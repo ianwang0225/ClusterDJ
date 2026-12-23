@@ -12,8 +12,9 @@ k-means 是自己用 numpy 手寫的（`backend/kmeans.py`），每一步迭代�
 | | 推薦下一首：「群內」和「換到某一群」的資料夾，一鍵載入沒在播的 deck |
 | | 接歌助手：小節倒數、所有接歌組合、按一下在段落邊界自動起播 |
 | Mixxx 每個 deck 的**整首概覽圖** | 段落色帶（前奏、鋪陳、高潮、間奏…）、建議的切出點和切入點 |
-| Mixxx 曲庫的**「分析」頁** | 下拉選單選要分析什麼：Mixxx（BPM、調性）、能量、段落，或全部 |
+| Mixxx 曲庫的**「分析」頁** | 下拉選單選要分析什麼：Mixxx（BPM、調性）、能量、段落、補曲風，或全部 |
 | Mixxx 的**播放清單** | 「k-means 推薦」清單自動更新，可以用 DDJ-200 瀏覽、載入 |
+| Mixxx 的**偏好設定 → Add-ons** | 進階設定：後端、自動選 k 的範圍、推薦幾首、接歌助手、補曲風 |
 | **3D 網頁** | 3D 圓柱分群圖、k-means 迭代動畫、選 k 的圖表、空間權重（展示用） |
 
 ---
@@ -54,8 +55,8 @@ k-means 是自己用 numpy 手寫的（`backend/kmeans.py`），每一步迭代�
 
 1. 把 `mixxx-patch\kmeans-dj-bridge.patch` 套到 `C:\mixxx`。如果原始碼裡有舊版的修改，會先問你，同意後備份到 `git stash` 再套新版。
 2. 自動找到 Visual Studio、載入 14.44 工具組，重新編譯 Mixxx（只編改到的檔案）。
-3. 把後端、網頁和專用的 Python 環境裝到 `C:\mixxx\build\kmeans\kmeansdj`。第一次要下載套件，會花幾分鐘。
-4. 把舊的分析結果（`energy_cache.json`、`structure_cache.json`）併到 `%LOCALAPPDATA%\Mixxx\kmeansdj`。
+3. 把後端、網頁和專用的 Python 環境裝到 `C:\mixxx\build\kmeans\kmeansdj`，並下載判斷曲風用的聲音模型（約 18 MB）。第一次要下載套件，會花幾分鐘。
+4. 把舊的分析結果（`energy_cache.json`、`structure_cache.json`、`genre_cache.json`）併到 `%LOCALAPPDATA%\Mixxx\kmeansdj`。
 
 看到「安裝完成」就好了。之後**只要打開 `C:\mixxx\build\kmeans\mixxx.exe`**，後端會在背景自動啟動、關掉 Mixxx 時一起結束。這個 kmeans-dj 資料夾可以刪掉。
 
@@ -83,7 +84,7 @@ install-windows.bat --mixxx D:\你的路徑\mixxx
 
 ### 1. 先分析曲庫
 
-分群需要每首歌的 BPM、調性和能量；接歌助手需要段落。全部在 Mixxx 裡做：
+分群需要每首歌的 BPM、調性和能量；接歌助手需要段落；群的名稱會用到曲風。全部在 Mixxx 裡做：
 
 1. 曲庫左邊的側欄點「**分析**」（Analyze）。
 2. 上方選「全部」顯示所有歌，按「**全選**」（或只選要分析的歌）。
@@ -94,11 +95,23 @@ install-windows.bat --mixxx D:\你的路徑\mixxx
    | Mixxx：BPM、調性、ReplayGain | Mixxx 原本的分析 | 剛加進曲庫的歌 |
    | k-means：能量 | 算響度、亮度、鼓點密度，算完自動重新分群 | 分群圖的半徑、亮度 |
    | k-means：段落（接歌助手） | 找小節線和 8 小節段落 | 接歌助手 |
-   | **分析全部** | 先做 Mixxx 的分析，完成後再算能量和段落 | 第一次用、加了新歌 |
+   | k-means：曲風（只補沒有標籤的歌） | 判斷曲風，寫進 Mixxx 的 Genre 欄 | 檔案沒有曲風標籤的歌 |
+   | **分析全部** | 先做 Mixxx 的分析，完成後再算能量、段落、補曲風 | 第一次用、加了新歌 |
 
 4. 按「**分析**」。進度顯示在按鈕右邊；按「停止分析」可以隨時停，已經分析好的會保留。
 
 已經分析過的歌不會重算，所以加了新歌之後，選「分析全部」再按一次就只會補新的。段落分析時，正在播和要接的歌會插隊先做，邊分析邊表演也沒問題。
+
+#### 自動補曲風
+
+Mixxx 不會偵測曲風，Genre 欄的內容是從音檔的標籤讀來的；很多音檔沒有寫。「k-means：曲風」會幫**Genre 是空白的歌**補上，已經有曲風的歌（包括你自己填的）絕對不會被改：
+
+1. **先查網路（MusicBrainz）**：用「歌手 + 專輯」查專輯的曲風，查不到再查歌手的曲風。曲風是人工標的，比較可靠。同一張專輯只查一次；MusicBrainz 規定每秒最多查 1 次，所以第一次會比較慢。
+2. **查不到再用聲音模型**：MTG 的 Discogs-EffNet 聽音訊，從 Discogs 的 400 種風格裡挑最像的一種。不需要網路。最像的風格分數太低時不填，寧可留白也不亂填。
+
+結果寫進 Mixxx 曲庫的 Genre 欄（只寫進 Mixxx 的資料庫，不會改音檔），表格裡看得到，不滿意可以直接雙擊修改。補完之後群的名稱會自動更新，例如「中能量 Future Bass」。
+
+聲音模型的授權是 CC BY-NC-SA 4.0，只能用在非商業用途（課堂作業沒問題）。模型對小眾風格（例如 kawaii future bass）不一定分得準，有些歌可能會被判成相近的大類。
 
 ### 2. K-MEANS 面板
 
@@ -148,12 +161,36 @@ install-windows.bat --mixxx D:\你的路徑\mixxx
 
 ### 5. 3D 網頁（展示用）
 
-按 K-MEANS 面板上的「3D」，或用瀏覽器開 <http://127.0.0.1:8000>。適合放在第二個螢幕或課堂報告：
+按 K-MEANS 面板上的「3D」，或用瀏覽器開 <http://127.0.0.1:8000>（連接埠可以在偏好設定 → Add-ons 改）。適合放在第二個螢幕或課堂報告：
 
 - **3D 圓柱**：角度是調性，高度是 BPM（對數刻度），半徑是能量。拖曳旋轉、滾輪縮放、右鍵平移。
 - **播放迭代過程**：一步一步看 Lloyd 演算法；「重新冷啟動」會從 k-means++ 重新開始。
 - **J 隨迭代下降**、**選 k**（手肘法、輪廓係數）、**空間權重**（能量、BPM 對距離的影響）。
 - **讓正在播的調性永遠朝向鏡頭**：相容的調性會出現在正在播的歌左右。
+
+### 6. 進階設定（偏好設定 → Add-ons）
+
+Mixxx 的「偏好設定」（Ctrl+P，或選單 Options → Preferences）左邊最下面多了「**Add-ons**」。改完按「套用」或「確定」立刻生效，不用重開 Mixxx；設定存在 Mixxx 自己的設定檔（`mixxx.cfg` 的 `[KmeansDJ]`），重新安裝插件也不會不見。「恢復預設值」會把這一頁改回預設。
+
+| 區塊 | 設定 | 預設 | 說明 |
+|---|---|---|---|
+| 後端 | Mixxx 啟動時自動啟動後端 | 開 | 關掉之後要自己用 `start-windows.bat` 或命令列開後端 |
+| | 3D 網頁的連接埠 | 8000 | 8000 被別的程式占用時改這裡，後端會自動重開 |
+| | 按鈕 | | 重新啟動後端、開啟紀錄檔、開啟分析資料夾、開啟 3D 網頁；旁邊顯示後端目前的狀態 |
+| 分群（自動選 k） | 最少幾群、最多幾群 | 3、10 | 自動選 k 的候選範圍 |
+| | 每群平均至少幾首 | 20 | 曲庫小的時候，群數上限是「歌數 ÷ 這個數字」 |
+| 推薦下一首 | 「群內」列出幾首 | 12 | 推薦樹裡「群內」資料夾的歌數 |
+| | 每個「換到某一群」列出幾首 | 6 | 每個橋接資料夾的歌數 |
+| | 同步到「k-means 推薦」播放清單 | 開 | 關掉就不會再改那個播放清單 |
+| | 播放清單：群內幾首、跨群幾首 | 10、5 | |
+| 接歌助手 | 排程時自動開 Sync | 開 | 關掉的話要接的歌保持原本的 BPM，自己推 pitch |
+| | 至少提前幾拍才列出接歌組合 | 4 | 太近、來不及準備的組合不列 |
+| | 最多列出幾個接歌組合 | 8 | |
+| 自動補曲風 | 先查 MusicBrainz | 開 | 關掉就完全不連網路 |
+| | 查不到時用聲音模型判斷 | 開 | |
+| | 聲音模型的最低分數 | 0.10 | 越高越保守：模型不夠確定的歌會留白 |
+
+3D 網頁上的空間權重、顯示方式等展示用的設定還是在網頁上調。
 
 ---
 
@@ -171,6 +208,14 @@ install-windows.bat --mixxx D:\你的路徑\mixxx
 
 還沒算能量。到「分析」頁選「k-means：能量」再按分析。
 
+**群的名稱一直是「xx BPM 帶」，沒有曲風**
+
+一群裡要超過一半的歌是同一個曲風，才會用曲風命名。先用「分析」頁的「k-means：曲風」補上空白的曲風；如果整個曲庫都是同一個曲風，程式會在名稱後面加上調性或 BPM 來區分。
+
+**補曲風時顯示「聲音模型無法使用」**
+
+模型沒有下載成功（安裝時沒有網路）。重新執行一次 `install-windows.bat` 會重試；開發模式則執行 `python -m backend.genre --download`。
+
 **接歌助手的小節線差一拍、段落不準**
 
 段落分析用的是 Mixxx 的 beatgrid。先在 Mixxx 裡把那首歌的 beatgrid 修正，再到「分析」頁重新分析段落；beatgrid 改了之後舊的結果會自動失效。
@@ -178,6 +223,10 @@ install-windows.bat --mixxx D:\你的路徑\mixxx
 **安裝器說找不到 MSVC 14.44 工具組**
 
 打開 Visual Studio Installer →「修改」→「個別元件」，勾選「MSVC v143 - VS 2022 C++ x64/x86 建置工具」。
+
+**3D 網頁打不開、紀錄檔寫「address already in use」**
+
+8000 連接埠被別的程式占用了。到偏好設定 → Add-ons 把「3D 網頁的連接埠」改成別的數字（例如 8765），按套用。
 
 **安裝器說 Mixxx 還開著**
 
@@ -287,7 +336,7 @@ $$J = \sum_{i=1}^{N} \lVert \mathbf{x}_i - \boldsymbol{\mu}_{c_i} \rVert^2$$
 
 勾選「自動」（K-MEANS 面板或網頁；安裝版預設開啟）之後：
 
-1. 候選範圍是 $k = 3$ 到 $\min(10,\ \lfloor N / 20 \rfloor)$。上限讓每群平均至少 20 首歌，大約夠在同一群裡接一個小時；群切太細對 DJ 沒有用。
+1. 候選範圍是 $k = 3$ 到 $\min(10,\ \lfloor N / 20 \rfloor)$（3、10、20 這三個數字可以在偏好設定 → Add-ons 改）。上限讓每群平均至少 20 首歌，大約夠在同一群裡接一個小時；群切太細對 DJ 沒有用。
 2. 每個 $k$ 都跑一次 k-means，算輪廓係數 $\bar{s}(k)$。
 3. 取分數最高的 $\bar{s}_{\max}$；所有 $\bar{s}(k) \ge \bar{s}_{\max} - 0.02$ 的 $k$ 都算一樣好，**取其中最小的**（群越少越好記、越好用）。
 4. 有新歌、能量更新或調權重之後會重新評估，但新的 $k$ 要比目前的 $k$ 高出 0.02 以上才會換，避免 $k$ 跳來跳去。
@@ -325,7 +374,9 @@ backend/
   structure.py    段落分析：小節線、8 小節段落、段落標籤
   transitions.py  接歌組合的評分
   assist.py       接歌助手：段落快取、背景分析佇列、排程起播
-  jobs.py         「分析」頁啟動的能量／段落分析
+  jobs.py         「分析」頁啟動的能量／段落／曲風分析
+  settings.py     偏好設定 → Add-ons 的設定：檢查範圍、套用到各模組
+  genre.py        補曲風：MusicBrainz 查詢 + Discogs-EffNet 聲音模型（ONNX）
   mixxx_bridge.py 和 Mixxx 用 UDP 溝通
   mixxx_ui.py     把分群圖、推薦樹、段落、接歌組合推給 Mixxx 介面
   mixxx_watch.py  （實驗性）輪詢 Mixxx 資料庫
@@ -351,8 +402,8 @@ tests/
 ```
 C:\mixxx\build\kmeans\
   mixxx.exe
-  kmeansdj\               插件：backend、frontend、python（專用的 Python 環境）
+  kmeansdj\               插件：backend、frontend、python（專用的 Python 環境）、models（曲風模型）
 %LOCALAPPDATA%\Mixxx\kmeansdj\
-  energy_cache.json, structure_cache.json   分析結果
+  energy_cache.json, structure_cache.json, genre_cache.json   分析結果
   backend.log                               後端的紀錄
 ```

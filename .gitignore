@@ -7,6 +7,10 @@ __pycache__/
 # 分析快取：內容是你電腦上音檔的完整路徑，不要上傳
 energy_cache.json
 structure_cache.json
+genre_cache.json
+
+# 下載的曲風模型（約 18 MB，安裝器會自動下載）
+models/
 
 # 編輯器／系統
 .vscode/

@@ -71,6 +71,7 @@ class MixxxUi:
         self.jobs = None            # backend.jobs.Jobs，由 server 設定
         self.start_energy = None    # async (tracks=None)：在背景開始算能量
         self.refresh_from_db = None  # async ()：重新讀 Mixxx 資料庫（BPM、調性、beatgrid）
+        self.start_genre = None     # async (tracks=None)：在背景補曲風
 
     # ------------------------------------------------------------ 送出
 
@@ -326,10 +327,13 @@ class MixxxUi:
                 await self.start_energy(tracks)
             if "structure" in what:
                 self.jobs.start_structure(tracks)
+            if "genre" in what and self.start_genre is not None:
+                await self.start_genre(tracks)
             self.push_jobs()
         elif action == "stop_analysis" and self.jobs:
             self.jobs.stop_energy()
             self.jobs.stop_structure()
+            self.jobs.stop_genre()
             self.push_jobs()
         elif action == "select_target":
             tid = f"{prefix}:{msg.get('trackId')}"

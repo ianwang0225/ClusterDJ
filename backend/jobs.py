@@ -12,6 +12,7 @@ import os
 import threading
 
 from . import energy as en
+from . import genre as gn
 
 
 def has_librosa() -> bool:
@@ -71,6 +72,9 @@ class Jobs:
         self.store = store
         self.demo = demo
         self.energy = EnergyJob()
+        self.genre = gn.GenreJob()
+        self.genre_use_network = True   # 偏好設定：用 MusicBrainz
+        self.genre_use_model = True     # 偏好設定：用聲音模型
         self.librosa = has_librosa()
 
     # ------------------------------------------------------------ 狀態
@@ -89,6 +93,11 @@ class Jobs:
                        "done": self.energy.done, "todo": self.energy.total,
                        "failed": self.energy.failed, "current": self.energy.current,
                        "result": self.energy.last_result},
+            "genre": {"running": self.genre.running,
+                      "ready": sum(1 for t in tracks if (t.genre or "").strip()), "total": len(tracks),
+                      "done": self.genre.done, "todo": self.genre.total, "failed": self.genre.failed,
+                      "current": self.genre.current, "result": self.genre.last_result,
+                      "model": gn.model_available()},
             "structure": {"running": b["running"], "ready": s_ready, "total": s_total,
                           "done": b["done"], "todo": b["total"], "failed": b["failed"],
                           "current": b["current"], "result": b.get("result")},
@@ -137,6 +146,58 @@ class Jobs:
 
     def stop_energy(self) -> None:
         self.energy.stop()
+
+    # ------------------------------------------------------------ 曲風
+
+    async def run_genre(self, *, notify, send_genres, on_finished, tracks=None) -> None:
+        """send_genres(items)：把 [{"trackId", "genre"}] 寫進 Mixxx 曲庫（只填空白的）。"""
+        if self.genre.running:
+            return
+        self.genre.running = True
+        self.genre.last_result = None
+        loop = asyncio.get_running_loop()
+        tracks = list(self.engine.tracks if tracks is None else tracks)
+        pending: list[dict] = []
+
+        def flush():
+            if pending:
+                items = list(pending)
+                pending.clear()
+                loop.call_soon_threadsafe(send_genres, items)
+
+        def on_result(track, genre, source):
+            track.genre = genre                     # 後端這邊馬上用新的曲風命名
+            num = track.extra.get("mixxx_id")
+            if num is not None:
+                pending.append({"trackId": int(num), "genre": genre})
+            if len(pending) >= 20:
+                flush()
+
+        def progress():
+            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(notify()))
+
+        try:
+            counts = await asyncio.to_thread(self.genre.run, tracks, progress, on_result,
+                                             use_network=self.genre_use_network,
+                                             use_model=self.genre_use_model)
+            flush()
+            job = self.genre
+            if job.total == 0:
+                job.last_result = "選取的歌都已經有曲風了"
+            else:
+                found = counts["musicbrainz"] + counts["model"]
+                stopped = "已停止：" if job._stop.is_set() else "完成："
+                job.last_result = (f"{stopped}補了 {found} 首（網路 {counts['musicbrainz']}、"
+                                   f"模型 {counts['model']}），{counts['none']} 首判斷不出來")
+                if counts.get("model_error"):
+                    job.last_result += "；聲音模型無法使用（重新執行安裝器下載模型）"
+            await on_finished()
+        finally:
+            self.genre.running = False
+            await notify()
+
+    def stop_genre(self) -> None:
+        self.genre.stop()
 
     # ------------------------------------------------------------ 段落
 

@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from .assist import Assistant, StructureStore
 from .engine import Engine
 from .jobs import Jobs
+from . import settings as settings_mod
 from .library import Track, demo_library, find_mixxx_db, load_mixxx
 from .mixxx_bridge import MixxxBridge
 from .mixxx_ui import MixxxUi
@@ -91,6 +92,8 @@ def create_app(engine: Engine, *, demo: bool, db: Path | None = None,
         """把目前的推薦（群內在前、跨群的橋在後）同步到 Mixxx 的播放清單。"""
         if bridge is None or not bridge.connected:
             return
+        if PLAYLIST_SAME == 0 and PLAYLIST_BRIDGES == 0:
+            return  # 偏好設定關掉了播放清單同步
         rec = engine.recommend(n_same=PLAYLIST_SAME, n_bridge=PLAYLIST_BRIDGES)
         if rec is None:
             return
@@ -154,6 +157,8 @@ def create_app(engine: Engine, *, demo: bool, db: Path | None = None,
             if tid in engine.by_id:
                 await run(engine.set_now_playing, tid)
                 return
+        if kind in ("hello", "status") and "settings" in msg:
+            await apply_settings(msg["settings"])
         if kind == "hello":
             async with lock:
                 sync_playlist()  # Mixxx 剛啟動：立刻把推薦清單補上
@@ -233,14 +238,53 @@ def create_app(engine: Engine, *, demo: bool, db: Path | None = None,
                 await asyncio.to_thread(attach_energy, engine.tracks)
                 sync_playlist()
                 state = full_state()
-                push_ui()
             else:
                 state = None
+            push_ui()   # 曲風改了也要更新群的名稱
         if state is not None:
             await hub.broadcast({"type": "state", "state": state})
 
+    def send_genres(items):
+        if bridge is not None:
+            bridge.send({"cmd": "set_genres", "items": items})
+
+    async def genre_finished():
+        # 曲風只影響群的名稱：重新推給 Mixxx 和網頁
+        async with lock:
+            sync_playlist()
+            state = full_state()
+            push_ui()
+        await hub.broadcast({"type": "state", "state": state})
+
+    async def start_genre(tracks=None):
+        asyncio.ensure_future(jobs.run_genre(notify=notify_jobs, send_genres=send_genres,
+                                             on_finished=genre_finished, tracks=tracks))
+        await asyncio.sleep(0)
+
+    current_settings: dict = {}
+
+    async def apply_settings(raw) -> None:
+        """Mixxx 偏好設定（Add-ons 頁）改了：套用並重新推薦。"""
+        new = settings_mod.clean(raw)
+        if new == current_settings:
+            return
+        old = dict(current_settings)
+        current_settings.clear()
+        current_settings.update(new)
+        settings_mod.apply(new, assistant=assistant, jobs=jobs)
+        print(f"[settings] 套用 Mixxx 的偏好設定", flush=True)
+        auto_keys = ("auto_k_min", "auto_k_max", "tracks_per_cluster")
+        if old and engine.auto_k and any(old.get(k) != new[k] for k in auto_keys):
+            await run(engine.set_auto_k, True)   # 自動選 k 的範圍變了：重新選
+        else:
+            async with lock:
+                sync_playlist()
+                if ui is not None:
+                    ui.push_all()
+
     if ui is not None:
         ui.start_energy = start_energy
+        ui.start_genre = start_genre
         ui.refresh_from_db = refresh_from_db
     store.on_progress = notify_jobs
 
@@ -272,17 +316,19 @@ def create_app(engine: Engine, *, demo: bool, db: Path | None = None,
 
     @app.post("/api/jobs/{kind}")
     async def control_job(kind: str, body: dict = Body(default={})):
-        """整個曲庫的能量或段落分析。body: {"action": "start" | "stop"}"""
+        """整個曲庫的能量、段落或曲風分析。body: {"action": "start" | "stop"}"""
         action = body.get("action", "start")
-        if kind not in ("energy", "structure") or action not in ("start", "stop"):
+        if kind not in ("energy", "structure", "genre") or action not in ("start", "stop"):
             raise HTTPException(404, "unknown job")
         if action == "stop":
-            jobs.stop_energy() if kind == "energy" else jobs.stop_structure()
+            {"energy": jobs.stop_energy, "structure": jobs.stop_structure, "genre": jobs.stop_genre}[kind]()
         else:
             reason = jobs.check()
             if reason:
                 raise HTTPException(409, reason)
-            if kind == "energy":
+            if kind == "genre":
+                await start_genre()
+            elif kind == "energy":
                 await start_energy()
             else:
                 jobs.start_structure()
@@ -409,8 +455,10 @@ def main() -> None:
         from . import structure as _structure
         data = Path(args.data_dir)
         data.mkdir(parents=True, exist_ok=True)
+        from . import genre as _genre
         _energy.CACHE_FILE = data / "energy_cache.json"
         _structure.CACHE_FILE = data / "structure_cache.json"
+        _genre.CACHE_FILE = data / "genre_cache.json"
         print(f"[data] 分析快取放在 {data}")
 
     db: Path | None = None

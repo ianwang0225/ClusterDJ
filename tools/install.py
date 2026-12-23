@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PATCH = ROOT / "mixxx-patch" / "kmeans-dj-bridge.patch"
 PLUGIN_DIRS = ("backend", "frontend")
 PLUGIN_FILES = ("requirements.txt",)
-CACHES = ("energy_cache.json", "structure_cache.json")
+CACHES = ("energy_cache.json", "structure_cache.json", "genre_cache.json")
 IS_WIN = os.name == "nt"
 
 
@@ -229,10 +229,17 @@ def install_plugin(build_dir: Path, base_python: str) -> Path:
     }, ensure_ascii=False, indent=1), encoding="utf-8")
 
     say("檢查後端能不能啟動 …")
-    res = run([str(py), "-c", "import backend.server, librosa; print('ok')"], cwd=plugin,
+    res = run([str(py), "-c", "import backend.server, librosa, onnxruntime; print('ok')"], cwd=plugin,
               check=False, capture=True)
     if res.returncode != 0 or "ok" not in res.stdout:
         raise InstallError(f"後端載入失敗：\n{res.stdout}")
+    # 曲風用的聲音模型（約 18 MB）；下載失敗也沒關係，曲風分析會只用 MusicBrainz
+    res = run([str(py), "-m", "backend.genre", "--download"], cwd=plugin, check=False, capture=True)
+    if res.returncode == 0:
+        say("曲風模型已就緒（Discogs-EffNet，授權 CC BY-NC-SA 4.0，非商業用途）。")
+    else:
+        say("曲風模型下載失敗，曲風分析會只用 MusicBrainz（網路）。之後再跑一次安裝器會重試。")
+        say("    " + (res.stdout or "").strip().splitlines()[-1] if res.stdout else "")
     say(f"後端已安裝：{plugin}")
     return plugin
 

@@ -635,3 +635,170 @@ def test_process_alive_and_installer_helpers():
     new = install.new_files_in_patch()
     assert "src/kmeansdj/kmeansdjbridge.cpp" in new and "res/skins/LateNight/kmeansdj_rack.xml" in new
     assert "src/coreservices.cpp" not in new
+
+
+# ------------------------------------------------------------ 曲風
+
+def test_melspectrogram_matches_essentia():
+    """前處理要和 Essentia 的 TensorflowInputMusiCNN 一模一樣，模型才判斷得準。"""
+    from pathlib import Path
+    from backend.genre import melspectrogram, patches
+
+    data = np.load(Path(__file__).parent / "data" / "musicnn_ref.npz")
+    mel = melspectrogram(data["y16"])
+    assert mel.shape == data["ref"].shape
+    assert np.abs(mel - data["ref"]).max() < 1e-3
+    p = patches(np.zeros((1000, 96), np.float32))
+    assert p.shape == (1 + (1000 - 128) // 62, 128, 96)
+
+
+def _fake_style_model(tmp_path, favourite: int):
+    """和 Discogs-EffNet 一樣的輸入輸出（[N,128,96] → 400 個風格分數 + 1280 維 embedding）。"""
+    import json as _json
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    w = np.full((96, 400), -0.5, np.float32)
+    w[:, favourite] = 0.5
+    graph = helper.make_graph(
+        [helper.make_node("ReduceMean", ["melspectrogram"], ["m"], axes=[1], keepdims=0),
+         helper.make_node("MatMul", ["m", "W"], ["logits"]),
+         helper.make_node("Sigmoid", ["logits"], ["activations"]),
+         helper.make_node("MatMul", ["m", "E"], ["embeddings"])],
+        "fake",
+        [helper.make_tensor_value_info("melspectrogram", TensorProto.FLOAT, ["N", 128, 96])],
+        [helper.make_tensor_value_info("embeddings", TensorProto.FLOAT, ["N", 1280]),
+         helper.make_tensor_value_info("activations", TensorProto.FLOAT, ["N", 400])],
+        [numpy_helper.from_array(w, "W"), numpy_helper.from_array(np.zeros((96, 1280), np.float32), "E")])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, tmp_path / "discogs-effnet-bsdynamic-1.onnx")
+    labels = [f"Electronic---Style {i}" for i in range(400)]
+    labels[favourite] = "Electronic---Future Jazz"
+    (tmp_path / "discogs-effnet-bs64-1.json").write_text(_json.dumps({"classes": labels}))
+
+
+def test_genre_job_musicbrainz_then_model(tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from backend import genre as gn
+    from backend.keys import parse_key
+    from backend.library import Track
+    from tests.synth import write_wav
+
+    monkeypatch.setattr(gn, "CACHE_FILE", tmp_path / "genre_cache.json")
+    _fake_style_model(tmp_path, favourite=123)
+    wav = str(tmp_path / "a.wav")
+    write_wav(wav, bpm=124, seed=1, sections=[("intro", 8), ("drop", 8)])
+
+    tracks = [
+        Track(id="mixxx:1", title="a", artist="Snail's House,", album="Pixel Galaxy", location=wav, extra={"mixxx_id": 1}),
+        Track(id="mixxx:2", title="b", artist="Snail's House", album="Pixel Galaxy", location=wav, extra={"mixxx_id": 2}),
+        Track(id="mixxx:3", title="c", artist="Nobody Knows", album="?", location=wav, extra={"mixxx_id": 3}),
+        Track(id="mixxx:4", title="d", artist="X", genre="Techno", location=wav, extra={"mixxx_id": 4}),
+    ]
+    for t in tracks:
+        t.key, t.bpm = parse_key("8A"), 124.0
+    calls = []
+
+    def fetch(path, params):
+        calls.append(path)
+        if path == "release-group/":
+            if "Pixel Galaxy" in params["query"]:
+                return {"release-groups": [{"id": "rg1", "score": 100}]}
+            return {"release-groups": []}
+        if path == "release-group/rg1":
+            return {"genres": [{"name": "electronic", "count": 1}, {"name": "future bass", "count": 3}]}
+        if path == "artist/":
+            return {"artists": []}
+        raise AssertionError(path)
+
+    job = gn.GenreJob()
+    results = []
+    counts = job.run(tracks, lambda: None, lambda t, g, s: results.append((t.id, g, s)),
+                     fetch=fetch, model=gn.StyleModel(tmp_path))
+    assert ("mixxx:1", "Future Bass", "musicbrainz") in results
+    assert ("mixxx:2", "Future Bass", "musicbrainz") in results          # 同一張專輯只查一次
+    assert ("mixxx:3", "Future Jazz", "model") in results                # 網路查不到 → 聲音模型
+    assert all(r[0] != "mixxx:4" for r in results)                       # 已經有曲風的不動
+    assert calls.count("release-group/rg1") == 1
+    assert counts["musicbrainz"] == 2 and counts["model"] == 1 and job.total == 3
+    # 第二次：全部從快取來，不再上網、不再跑模型
+    calls.clear()
+    for t in tracks[:3]:
+        t.genre = ""
+    counts2 = job.run(tracks, lambda: None, lambda *a: None, fetch=fetch, model=object())
+    assert calls == [] and counts2["musicbrainz"] == 2 and counts2["model"] == 1
+
+
+def test_genre_job_network_down_uses_model_only(tmp_path, monkeypatch):
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from backend import genre as gn
+    from backend.library import Track
+    from tests.synth import write_wav
+
+    monkeypatch.setattr(gn, "CACHE_FILE", tmp_path / "genre_cache.json")
+    _fake_style_model(tmp_path, favourite=7)
+    wav = str(tmp_path / "a.wav")
+    write_wav(wav, bpm=124, seed=1, sections=[("intro", 8), ("drop", 8)])
+    tracks = [Track(id=f"mixxx:{i}", title=str(i), artist="A", album="B", location=wav) for i in range(3)]
+    tries = []
+
+    def fetch(path, params):
+        tries.append(path)
+        raise OSError("no network")
+
+    counts = gn.GenreJob().run(tracks, lambda: None, lambda *a: None, fetch=fetch, model=gn.StyleModel(tmp_path))
+    assert len(tries) == 1 and counts["model"] == 3                      # 連不上一次就不再試
+    assert gn.load_cache() and not any(k.startswith("mb:") for k in gn.load_cache())
+
+
+def test_nice_genre_names():
+    from backend.genre import nice_genre
+    assert nice_genre("future bass") == "Future Bass"
+    assert nice_genre("Electronic---Drum n Bass") == "Drum n Bass"
+    assert nice_genre("edm") == "EDM"
+    assert nice_genre("drum and bass") == "Drum and Bass"
+
+
+def test_settings_clean_converts_and_clamps():
+    from backend import settings as st
+
+    assert st.clean(None) == st.DEFAULTS
+    s = st.clean({
+        "auto_k_min": "5", "auto_k_max": "3",      # max 小於 min → 跟著 min
+        "rec_same": "999", "max_options": "0",     # 超出範圍 → 夾住
+        "sync_playlist": "0", "arm_sync": "1",
+        "genre_min_score": "0.35", "min_lead_beats": "abc",  # 壞值 → 預設
+        "unknown": 7,
+    })
+    assert s["auto_k_min"] == 5 and s["auto_k_max"] == 5
+    assert s["rec_same"] == 50 and s["max_options"] == 1
+    assert s["sync_playlist"] is False and s["arm_sync"] is True
+    assert abs(s["genre_min_score"] - 0.35) < 1e-9
+    assert s["min_lead_beats"] == st.DEFAULTS["min_lead_beats"]
+    assert "unknown" not in s
+
+
+def test_settings_apply_reaches_modules():
+    from types import SimpleNamespace
+    from backend import engine as eng, genre as gn, mixxx_ui as mui, server as srv
+    from backend import settings as st
+
+    saved = (eng.AUTO_K_MIN, eng.AUTO_K_MAX, eng.AUTO_TRACKS_PER_CLUSTER, mui.TREE_SAME,
+             mui.TREE_PER_CLUSTER, srv.PLAYLIST_SAME, srv.PLAYLIST_BRIDGES, gn.MIN_ACTIVATION)
+    try:
+        assistant = SimpleNamespace()
+        jobs = SimpleNamespace()
+        s = st.clean({"auto_k_min": 4, "auto_k_max": 7, "rec_same": 9, "sync_playlist": "0",
+                      "arm_sync": 0, "max_options": 3, "genre_model": 0, "genre_min_score": 0.2})
+        st.apply(s, assistant=assistant, jobs=jobs)
+        assert (eng.AUTO_K_MIN, eng.AUTO_K_MAX, mui.TREE_SAME) == (4, 7, 9)
+        assert srv.PLAYLIST_SAME == 0 and srv.PLAYLIST_BRIDGES == 0
+        assert assistant.arm_sync is False and assistant.max_options == 3
+        assert jobs.genre_use_model is False and jobs.genre_use_network is True
+        assert abs(gn.MIN_ACTIVATION - 0.2) < 1e-9
+    finally:
+        (eng.AUTO_K_MIN, eng.AUTO_K_MAX, eng.AUTO_TRACKS_PER_CLUSTER, mui.TREE_SAME,
+         mui.TREE_PER_CLUSTER, srv.PLAYLIST_SAME, srv.PLAYLIST_BRIDGES, gn.MIN_ACTIVATION) = saved

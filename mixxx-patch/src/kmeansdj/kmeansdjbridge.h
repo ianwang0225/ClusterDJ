@@ -5,6 +5,8 @@
 #include <QList>
 #include <QObject>
 #include <QPointer>
+
+#include "preferences/usersettings.h"
 #include <QString>
 
 #include "track/track_decl.h"
@@ -68,6 +70,8 @@ class Model;
 /// In-app UI (skin node <KmeansDJ> and the phrase band on WOverview):
 ///   backend -> Mixxx: ui_map (chunked), ui_tree, ui_structure, ui_assist,
 ///   ui_message; stored in kmeansdj::Model and drawn by the widgets.
+///   set_genres {"items":[{"trackId":N,"genre":"..."}]}: fills the genre of
+///   tracks whose genre is still empty (never overwrites).
 ///   Mixxx -> backend: {"type":"ui","action":"set_k"|"auto_k"|
 ///   "select_target"|"launch"|"refresh", ...}
 class KmeansDjBridge : public QObject {
@@ -86,7 +90,24 @@ class KmeansDjBridge : public QObject {
     /// $KMEANSDJ_HOME) unless one is already running, e.g. a development
     /// backend started by hand. Set MIXXX_KMEANSDJ_AUTOSTART=0 to disable.
     /// The backend exits by itself when Mixxx quits or disappears.
-    void startBackendIfInstalled(const QString& settingsPath);
+    void startBackendIfInstalled(UserSettingsPointer pConfig);
+
+    /// Settings of the "Add-ons" preferences page, stored in [KmeansDJ].
+    static const char* const kSettingKeys[];
+    static QString configGroup() {
+        return QStringLiteral("[KmeansDJ]");
+    }
+    /// Sends the current settings to the backend right away (they are also
+    /// part of every status message) and restarts the backend we started if
+    /// the web port changed.
+    void settingsChanged();
+    /// Restarts the backend started by Mixxx. Returns an error message, or
+    /// an empty string on success.
+    QString restartBackend();
+    int webPort() const;
+    QString dataDir() const {
+        return m_dataDir;
+    }
 
     enum class BackendState {
         Unknown,       // nothing tried yet
@@ -151,6 +172,7 @@ class KmeansDjBridge : public QObject {
     void handleCommand(const QJsonObject& command);
     void handleLoad(const QJsonObject& command);
     void handleSetRecommendations(const QJsonObject& command);
+    void handleSetGenres(const QJsonObject& command);
     void handlePrepare(const QJsonObject& command);
     void handleArm(const QJsonObject& command);
     void cancelArm(const QString& reason);
@@ -191,6 +213,14 @@ class KmeansDjBridge : public QObject {
     qint64 m_lastBackendMillis;
     QHash<int, QString> m_descriptions;
     QProcess* m_pBackend;
+    UserSettingsPointer m_pConfig;
+    QString m_dataDir;
+    QString m_backendHome;
+    QString m_backendPython;
+    int m_backendPort;
+    bool m_restarting;
+    QJsonObject settingsJson() const;
+    void launchBackend();
     BackendState m_backendState;
     QString m_backendLogPath;
     static QPointer<KmeansDjBridge> s_pInstance;

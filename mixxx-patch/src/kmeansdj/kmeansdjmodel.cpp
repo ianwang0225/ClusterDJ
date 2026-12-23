@@ -340,6 +340,7 @@ void Model::handleJobs(const QJsonObject& command) {
     m_jobs.demo = command.value(QStringLiteral("demo")).toBool(false);
     m_jobs.energy = parse(command.value(QStringLiteral("energy")).toObject());
     m_jobs.structure = parse(command.value(QStringLiteral("structure")).toObject());
+    m_jobs.genre = parse(command.value(QStringLiteral("genre")).toObject());
     emit jobsChanged();
 }
 

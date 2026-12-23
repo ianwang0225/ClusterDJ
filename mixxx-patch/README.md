@@ -18,6 +18,8 @@
 | `src/kmeansdj/wkmeanspanel.h/.cpp` | 新增：K-MEANS 面板（推薦樹、接歌助手、k 的設定） |
 | `src/kmeansdj/wkmeansmap.h/.cpp` | 新增：2D 分群圖 |
 | `src/kmeansdj/kmeansdjoverlay.h/.cpp` | 新增：在概覽圖上畫段落色帶與切入點 |
+| `src/kmeansdj/dlgprefkmeansdj.h/.cpp` | 新增：偏好設定的「Add-ons」頁 |
+| `src/preferences/dialog/dlgpreferences.cpp` | 把 Add-ons 頁加進偏好設定（8 行） |
 | `src/widget/woverview.cpp` | 呼叫上面的 overlay（14 行） |
 | `src/library/analysis/dlganalysis.h/.cpp` | 「分析」頁的下拉選單和 k-means 分析進度 |
 | `src/skin/legacy/legacyskinparser.h/.cpp` | 新的 skin 元件 `<KmeansDJ>`（20 行） |
@@ -42,7 +44,8 @@
 | Mixxx：BPM、調性、ReplayGain | Mixxx 原本的分析 |
 | k-means：能量 | 後端用 librosa 算響度、亮度、鼓點密度；算完自動重新分群 |
 | k-means：段落（接歌助手） | 後端用 Mixxx 的 beatgrid 找小節線和 8 小節段落 |
-| 分析全部 | 先做 Mixxx 的分析；完成後後端重新讀資料庫（拿到新的 BPM、調性、beatgrid），再算能量和段落 |
+| k-means：曲風（只補沒有標籤的歌） | 後端先查 MusicBrainz，查不到用聲音模型；結果用 `set_genres` 寫進 Genre 欄，只填空白的 |
+| 分析全部 | 先做 Mixxx 的分析；完成後後端重新讀資料庫（拿到新的 BPM、調性、beatgrid），再算能量、段落、補曲風 |
 
 用法：選項目 → 在表格裡選歌（「全選」可以選全部）→ 按「分析」。進度顯示在按鈕右邊；分析中按鈕變成「停止分析」，一個按鈕停掉所有正在跑的分析，已經分析好的會保留。已經分析過的歌不會重算。段落分析時，表演中需要的歌（正在播的、要接的）會插隊先做。下拉選單的選擇會記住。
 2. **推薦下一首**：資料夾式的分支。
@@ -187,11 +190,12 @@ cmake --build build\kmeans --target mixxx
 Mixxx 啟動時，橋會找 `mixxx.exe` 旁邊的 `kmeansdj` 資料夾（或環境變數 `KMEANSDJ_HOME` 指的資料夾），用裡面的 `python\Scripts\python.exe` 在背景（沒有視窗）啟動後端：
 
 ```
-python -m backend.server --auto-k --db <Mixxx 設定>\mixxxdb.sqlite --data-dir <Mixxx 設定>\kmeansdj --parent-pid <Mixxx 的 PID>
+python -m backend.server --auto-k --db <Mixxx 設定>\mixxxdb.sqlite --data-dir <Mixxx 設定>\kmeansdj --parent-pid <Mixxx 的 PID> --port <3D 網頁的連接埠>
 ```
 
 - 已經有後端在跑（佔用 UDP 9100，例如開發時手動開的）：不啟動，直接用那個。
-- 環境變數 `MIXXX_KMEANSDJ_AUTOSTART=0`：不啟動。
+- 環境變數 `MIXXX_KMEANSDJ_AUTOSTART=0`，或偏好設定 → Add-ons 取消「Mixxx 啟動時自動啟動後端」：不啟動。
+- 偏好設定 → Add-ons 的「重新啟動後端」：送 `bye`、等舊的結束，再開一個新的（只限 Mixxx 自己開的後端；外部開的會顯示「外部」）。改連接埠時也會自動這樣做。
 - Mixxx 關閉時送出 `bye`，後端收到就正常結束；Mixxx 當掉的話，後端每 3 秒檢查 Mixxx 的 PID，發現不在了也會結束。
 - 後端的輸出寫在 `<Mixxx 設定>\kmeansdj\backend.log`，K-MEANS 面板連不上時會顯示原因（還沒安裝、啟動中、啟動失敗）。
 
@@ -222,7 +226,22 @@ python tools\fake_mixxx.py --auto-mix 20
 
 ## 設定
 
-用環境變數調整（在啟動 Mixxx 之前設定）：
+進階設定在 Mixxx 的**偏好設定 → Add-ons**，存在 `mixxx.cfg` 的 `[KmeansDJ]`：
+
+| 鍵 | 預設 | 鍵 | 預設 |
+|---|---|---|---|
+| `autostart` | 1 | `web_port` | 8000 |
+| `auto_k_min` | 3 | `auto_k_max` | 10 |
+| `tracks_per_cluster` | 20 | `rec_same` | 12 |
+| `rec_per_cluster` | 6 | `sync_playlist` | 1 |
+| `playlist_same` | 10 | `playlist_bridges` | 5 |
+| `arm_sync` | 1 | `min_lead_beats` | 4 |
+| `max_options` | 8 | `genre_musicbrainz` | 1 |
+| `genre_model` | 1 | `genre_min_score` | 0.10 |
+
+`autostart` 和 `web_port` 由 Mixxx 自己用；其他的值放在每個 `hello`／`status` 的 `"settings"` 裡送給後端，後端發現有變就套用（`backend/settings.py` 會再檢查一次範圍）。按「套用」時橋會馬上多送一次 `status`。`analyze_what` 記住「分析」頁下拉選單上次選的項目。
+
+另外可以用環境變數調整（在啟動 Mixxx 之前設定）：
 
 | 變數 | 預設 | 說明 |
 |---|---|---|
@@ -240,7 +259,8 @@ Mixxx → 後端（9100）：
 
 ```json
 {"type":"hello","version":1,"currentDeck":"[Channel1]","decks":[{"deck":"[Channel1]","playing":true,"track":{...}}]}
-{"type":"status", ...同上，每 5 秒一次}
+{"type":"status", ...同上，每 5 秒一次；按偏好設定的「套用」時也會送}
+// hello 和 status 都附上 "settings":{"auto_k_min":3,"auto_k_max":10,...,"genre_min_score":0.1}
 {"type":"now_playing","deck":"[Channel2]","track":{"id":123,"title":"...","artist":"...","bpm":124.0,"keyId":22,"keyText":"Am","location":"..."}}
 {"type":"loaded","deck":"[Channel2]","track":{...}}
 {"type":"ack","cmd":"load","deck":"[Channel2]","trackId":123,"message":"loading"}
@@ -269,7 +289,10 @@ Mixxx → 後端（9100）：
 {"cmd":"ui_structure","deck":"[Channel1]","trackId":13,"period":0.4839,"firstDownbeat":0.75,"phrases":[[start,end,"drop",energy,"高潮"],...]}
 {"cmd":"ui_assist","leaderTrackId":13,"target":{...},"options":[{"boundarySec":..,"entrySec":..,"main":"...","sub":"..."}],"hint":"..."}
 {"cmd":"ui_message","text":"..."}
+{"cmd":"set_genres","items":[{"trackId":13,"genre":"Future Bass"}]}
 ```
+
+`set_genres` 只會填 Genre 是空白的歌，不會覆蓋使用者自己填的。
 
 `ui_*` 是給 K-MEANS 面板畫圖用的資料，內容沒變就不會重送；分群圖太大時會分成好幾個封包（`part`／`parts`）。面板上的操作用 `{"type":"ui","action":"set_k"|"auto_k"|"select_target"|"launch"|"refresh",...}` 送回後端。
 

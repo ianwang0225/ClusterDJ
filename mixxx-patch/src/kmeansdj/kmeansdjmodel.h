@@ -132,6 +132,7 @@ struct JobsData {
     bool demo = false;
     JobState energy;
     JobState structure;
+    JobState genre;
 };
 
 /// Countdown inside the playing track, computed from its phrase structure.

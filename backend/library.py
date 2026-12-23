@@ -20,6 +20,7 @@ class Track:
     key: CamelotKey | None = None
     energy: float | None = None
     genre: str = ""
+    album: str = ""
     duration: float = 0.0
     location: str = ""
     extra: dict = field(default_factory=dict)
@@ -93,7 +94,7 @@ def load_mixxx(db_path: str | Path) -> list[Track]:
     conn = _connect_ro(Path(db_path))
     try:
         lib_cols = _columns(conn, "library")
-        want = [c for c in ("id", "artist", "title", "genre", "bpm", "key", "key_id",
+        want = [c for c in ("id", "artist", "title", "album", "genre", "bpm", "key", "key_id",
                             "duration", "location", "mixxx_deleted",
                             "beats", "beats_version", "samplerate") if c in lib_cols]
         sel = ", ".join(f"l.{c}" for c in want)
@@ -121,6 +122,7 @@ def load_mixxx(db_path: str | Path) -> list[Track]:
                 bpm=float(row.get("bpm") or 0.0),
                 key=key,
                 genre=row.get("genre") or "",
+                album=row.get("album") or "",
                 duration=float(row.get("duration") or 0.0),
                 location=row.get("path") or "",
                 extra=extra,

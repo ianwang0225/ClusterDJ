@@ -216,6 +216,8 @@ class Engine:
             if t is None:
                 new.append(f)
                 continue
+            # 曲風、專輯只影響群的名稱，不用重新分群
+            t.genre, t.album = f.genre, f.album
             before = (t.bpm, t.key, t.location, tuple(t.extra.get(k) for k in grid_keys))
             after = (f.bpm, f.key, f.location, tuple(f.extra.get(k) for k in grid_keys))
             if before != after:

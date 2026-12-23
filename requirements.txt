@@ -4,3 +4,5 @@ fastapi>=0.110
 uvicorn[standard]>=0.27
 # energy and phrase analysis:
 librosa>=0.10
+# genre detection (Discogs-EffNet ONNX model):
+onnxruntime>=1.17

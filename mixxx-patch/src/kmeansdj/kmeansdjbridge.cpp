@@ -89,6 +89,8 @@ KmeansDjBridge::KmeansDjBridge(PlayerManager* pPlayerManager,
           m_pModel(new kmeansdj::Model(this)),
           m_lastBackendMillis(-1),
           m_pBackend(nullptr),
+          m_backendPort(8000),
+          m_restarting(false),
           m_backendState(BackendState::Unknown) {
     s_pInstance = this;
     // Commands are only accepted on the loopback interface.
@@ -143,10 +145,60 @@ KmeansDjBridge::~KmeansDjBridge() {
     }
 }
 
-void KmeansDjBridge::startBackendIfInstalled(const QString& settingsPath) {
-    if (qEnvironmentVariable("MIXXX_KMEANSDJ_AUTOSTART") == QStringLiteral("0")) {
+const char* const KmeansDjBridge::kSettingKeys[] = {"auto_k_min",
+        "auto_k_max",
+        "tracks_per_cluster",
+        "rec_same",
+        "rec_per_cluster",
+        "sync_playlist",
+        "playlist_same",
+        "playlist_bridges",
+        "arm_sync",
+        "min_lead_beats",
+        "max_options",
+        "genre_musicbrainz",
+        "genre_model",
+        "genre_min_score",
+        nullptr};
+
+QJsonObject KmeansDjBridge::settingsJson() const {
+    QJsonObject out;
+    if (!m_pConfig) {
+        return out;
+    }
+    for (int i = 0; kSettingKeys[i]; ++i) {
+        const ConfigKey key(configGroup(), QString::fromLatin1(kSettingKeys[i]));
+        if (m_pConfig->exists(key)) {
+            out.insert(key.item, m_pConfig->getValueString(key));
+        }
+    }
+    return out;
+}
+
+int KmeansDjBridge::webPort() const {
+    if (!m_pConfig) {
+        return 8000;
+    }
+    const int port = m_pConfig->getValue(ConfigKey(configGroup(), QStringLiteral("web_port")), 8000);
+    return port > 0 && port < 65536 ? port : 8000;
+}
+
+void KmeansDjBridge::settingsChanged() {
+    send(statusPayload(QStringLiteral("status")));
+    if (m_pBackend && m_pBackend->state() != QProcess::NotRunning && webPort() != m_backendPort) {
+        kLogger.info() << "web port changed, restarting backend";
+        restartBackend();
+    }
+}
+
+void KmeansDjBridge::startBackendIfInstalled(UserSettingsPointer pConfig) {
+    m_pConfig = pConfig;
+    const QString settingsPath = pConfig->getSettingsPath();
+    m_dataDir = QDir(settingsPath).filePath(QStringLiteral("kmeansdj"));
+    if (qEnvironmentVariable("MIXXX_KMEANSDJ_AUTOSTART") == QStringLiteral("0") ||
+            !pConfig->getValue(ConfigKey(configGroup(), QStringLiteral("autostart")), true)) {
         m_backendState = BackendState::Disabled;
-        kLogger.info() << "backend autostart disabled (MIXXX_KMEANSDJ_AUTOSTART=0)";
+        kLogger.info() << "backend autostart disabled";
         return;
     }
     QString home = qEnvironmentVariable("KMEANSDJ_HOME");
@@ -175,23 +227,50 @@ void KmeansDjBridge::startBackendIfInstalled(const QString& settingsPath) {
             return;
         }
     }
+    m_backendHome = home;
+    m_backendPython = python;
+    launchBackend();
+}
 
-    const QString dataDir = QDir(settingsPath).filePath(QStringLiteral("kmeansdj"));
-    QDir().mkpath(dataDir);
-    m_backendLogPath = QDir(dataDir).filePath(QStringLiteral("backend.log"));
+void KmeansDjBridge::launchBackend() {
+    QDir().mkpath(m_dataDir);
+    m_backendLogPath = QDir(m_dataDir).filePath(QStringLiteral("backend.log"));
+    const QString settingsPath = m_pConfig->getSettingsPath();
+    m_backendPort = webPort();
 
-    m_pBackend = new QProcess(this);
-    m_pBackend->setWorkingDirectory(home);
-    m_pBackend->setProgram(python);
+    if (!m_pBackend) {
+        m_pBackend = new QProcess(this);
+        connect(m_pBackend,
+                &QProcess::finished,
+                this,
+                [this](int exitCode, QProcess::ExitStatus status) {
+                    if (m_restarting) {
+                        return;
+                    }
+                    kLogger.warning() << "backend exited, code" << exitCode << "status"
+                                      << status << "- see" << m_backendLogPath;
+                    m_backendState = BackendState::Failed;
+                });
+        connect(m_pBackend, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                kLogger.warning() << "backend failed to start:" << m_pBackend->errorString();
+                m_backendState = BackendState::Failed;
+            }
+        });
+    }
+    m_pBackend->setWorkingDirectory(m_backendHome);
+    m_pBackend->setProgram(m_backendPython);
     m_pBackend->setArguments({QStringLiteral("-m"),
             QStringLiteral("backend.server"),
             QStringLiteral("--auto-k"),
             QStringLiteral("--db"),
             QDir(settingsPath).filePath(QStringLiteral("mixxxdb.sqlite")),
             QStringLiteral("--data-dir"),
-            dataDir,
+            m_dataDir,
             QStringLiteral("--parent-pid"),
             QString::number(QCoreApplication::applicationPid()),
+            QStringLiteral("--port"),
+            QString::number(m_backendPort),
             QStringLiteral("--bridge-port"),
             QString::number(m_eventPort),
             QStringLiteral("--mixxx-port"),
@@ -210,23 +289,37 @@ void KmeansDjBridge::startBackendIfInstalled(const QString& settingsPath) {
                 pArgs->flags |= 0x08000000; // CREATE_NO_WINDOW
             });
 #endif
-    connect(m_pBackend,
-            &QProcess::finished,
-            this,
-            [this](int exitCode, QProcess::ExitStatus status) {
-                kLogger.warning() << "backend exited, code" << exitCode << "status" << status
-                                  << "- see" << m_backendLogPath;
-                m_backendState = BackendState::Failed;
-            });
-    connect(m_pBackend, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            kLogger.warning() << "backend failed to start:" << m_pBackend->errorString();
-            m_backendState = BackendState::Failed;
-        }
-    });
     m_backendState = BackendState::Started;
-    kLogger.info() << "starting backend" << python << "in" << home << "log:" << m_backendLogPath;
+    kLogger.info() << "starting backend" << m_backendPython << "in" << m_backendHome
+                   << "log:" << m_backendLogPath;
     m_pBackend->start();
+}
+
+QString KmeansDjBridge::restartBackend() {
+    if (m_backendState == BackendState::External) {
+        return QStringLiteral("external");
+    }
+    if (m_backendHome.isEmpty()) {
+        // Not started yet (autostart was off, or installed afterwards).
+        if (!m_pConfig) {
+            return QStringLiteral("no config");
+        }
+        startBackendIfInstalled(m_pConfig);
+        return m_backendState == BackendState::Started ? QString() : QStringLiteral("not installed");
+    }
+    if (m_pBackend && m_pBackend->state() != QProcess::NotRunning) {
+        m_restarting = true;
+        // "bye" makes the backend shut down cleanly; it then frees its ports.
+        send(QJsonObject{{QStringLiteral("type"), QStringLiteral("bye")}});
+        if (!m_pBackend->waitForFinished(4000)) {
+            m_pBackend->kill();
+            m_pBackend->waitForFinished(1000);
+        }
+        m_restarting = false;
+    }
+    m_lastBackendMillis = -1;
+    launchBackend();
+    return QString();
 }
 
 void KmeansDjBridge::send(const QJsonObject& message) {
@@ -289,6 +382,7 @@ QJsonObject KmeansDjBridge::statusPayload(const QString& type) const {
             {QStringLiteral("decks"), decks},
             {QStringLiteral("currentDeck"), current.isEmpty() ? QJsonValue() : QJsonValue(current)},
             {QStringLiteral("armed"), armedJson()},
+            {QStringLiteral("settings"), settingsJson()},
     };
 }
 
@@ -367,6 +461,25 @@ QString KmeansDjBridge::loadToFreeDeck(int trackId) {
     return QString();
 }
 
+void KmeansDjBridge::handleSetGenres(const QJsonObject& command) {
+    int updated = 0;
+    const QJsonArray items = command.value(QStringLiteral("items")).toArray();
+    for (const QJsonValue& value : items) {
+        const QJsonObject item = value.toObject();
+        const QString genre = item.value(QStringLiteral("genre")).toString().trimmed();
+        const TrackId id{QVariant(item.value(QStringLiteral("trackId")).toInt(-1))};
+        if (genre.isEmpty() || !id.isValid()) {
+            continue;
+        }
+        const TrackPointer pTrack = m_pTrackCollectionManager->getTrackById(id);
+        // Only fill empty genres: never overwrite what the user tagged.
+        if (pTrack && pTrack->getGenre().trimmed().isEmpty() && pTrack->updateGenre(genre)) {
+            ++updated;
+        }
+    }
+    kLogger.info() << "set_genres: filled" << updated << "of" << items.size() << "tracks";
+}
+
 QString KmeansDjBridge::trackDescription(int trackId) {
     auto it = m_descriptions.constFind(trackId);
     if (it != m_descriptions.constEnd()) {
@@ -425,6 +538,8 @@ void KmeansDjBridge::handleCommand(const QJsonObject& command) {
         handlePrepare(command);
     } else if (cmd == QStringLiteral("arm")) {
         handleArm(command);
+    } else if (cmd == QStringLiteral("set_genres")) {
+        handleSetGenres(command);
     } else if (m_pModel->handle(command)) {
         // ui_* data for the in-app widgets
     } else if (cmd == QStringLiteral("cancel_arm")) {

@@ -303,7 +303,9 @@ QWidget* WKmeansPanel::buildMapColumn() {
     pWeb->setToolTip(QStringLiteral("\u5728\u700F\u89BD\u5668\u6253\u958B 3D \u5206\u7FA4\u5716\uFF08\u5C55\u793A\u7528\uFF09"));
     pWeb->setCursor(Qt::PointingHandCursor);
     connect(pWeb, &QToolButton::clicked, this, []() {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("http://127.0.0.1:8000/")));
+        const KmeansDjBridge* pBridge = KmeansDjBridge::instance();
+        const int port = pBridge ? pBridge->webPort() : 8000;
+        QDesktopServices::openUrl(QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(port)));
     });
     pHeader->addWidget(pWeb);
     pLayout->addLayout(pHeader);

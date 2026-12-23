@@ -172,6 +172,10 @@ class Assistant:
         self.prefix = "demo" if demo else "mixxx"
         self._last_full = 0.0
         self._last_key = None
+        # 偏好設定（Mixxx → Add-ons）
+        self.arm_sync = True
+        self.min_lead_beats = 4
+        self.max_options = 8
 
     # ------------------------------------------------------------ 目前狀態
 
@@ -241,7 +245,8 @@ class Assistant:
         options = []
         if ls and ts and lead:
             rate = (lead.get("bpm") or ls["bpm"]) / ls["bpm"]
-            options = transition_options(ls, lead["pos"], ts, rate=rate)
+            options = transition_options(ls, lead["pos"], ts, rate=rate,
+                                         limit=self.max_options, min_lead_beats=self.min_lead_beats)
         tdeck = self.bridge.deck_of(tid) if (self.bridge and tid) else None
         return {
             "type": "assist",
@@ -293,7 +298,7 @@ class Assistant:
                 await asyncio.sleep(0.1)
 
         # 2. 對準切入點、開 Sync 與 Quantize
-        await b.request({"cmd": "prepare", "deck": deck, "positionSec": float(entry_sec), "sync": True},
+        await b.request({"cmd": "prepare", "deck": deck, "positionSec": float(entry_sec), "sync": bool(self.arm_sync)},
                         ("prepared",))
         # 3. 排程：正在播的 deck 走到段落邊界的那一刻起播
         await b.request({"cmd": "arm", "deck": deck, "leader": leader, "atSec": float(boundary_sec)},
