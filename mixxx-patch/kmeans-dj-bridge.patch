@@ -1,0 +1,3648 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 95eb1c8..f816d6f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -927,6 +927,11 @@ add_library(mixxx-lib STATIC EXCLUDE_FROM_ALL
+   src/engine/sync/internalclock.cpp
+   src/engine/sync/synccontrol.cpp
+   src/errordialoghandler.cpp
++  src/kmeansdj/kmeansdjbridge.cpp
++  src/kmeansdj/kmeansdjmodel.cpp
++  src/kmeansdj/kmeansdjoverlay.cpp
++  src/kmeansdj/wkmeansmap.cpp
++  src/kmeansdj/wkmeanspanel.cpp
+   src/library/analysis/analysisfeature.cpp
+   src/library/analysis/analysislibrarytablemodel.cpp
+   src/library/analysis/dlganalysis.cpp
+diff --git a/res/skins/LateNight/kmeansdj_rack.xml b/res/skins/LateNight/kmeansdj_rack.xml
+new file mode 100644
+index 0000000..b130eb9
+--- /dev/null
++++ b/res/skins/LateNight/kmeansdj_rack.xml
+@@ -0,0 +1,24 @@
++<!--
++  k-means DJ panel: 2D cluster map (key angle, BPM radius, energy brightness),
++  recommendation tree (same cluster / bridges to each other cluster) and the
++  transition assistant. Drawn by the <KmeansDJ> widget of the k-means DJ
++  patch; toggled with the K-MEANS button in the toolbar.
++-->
++<Template>
++  <WidgetGroup>
++    <ObjectName>KmeansDjRack</ObjectName>
++    <Layout>vertical</Layout>
++    <SizePolicy>me,f</SizePolicy>
++    <MinimumSize>-1,280</MinimumSize>
++    <MaximumSize>-1,280</MaximumSize>
++    <Children>
++      <KmeansDJ>
++        <SizePolicy>me,me</SizePolicy>
++      </KmeansDJ>
++    </Children>
++    <Connection>
++      <ConfigKey persist="true">[Skin],show_kmeansdj</ConfigKey>
++      <BindProperty>visible</BindProperty>
++    </Connection>
++  </WidgetGroup>
++</Template>
+diff --git a/res/skins/LateNight/skin.xml b/res/skins/LateNight/skin.xml
+index 2e4a544..245f75c 100644
+--- a/res/skins/LateNight/skin.xml
++++ b/res/skins/LateNight/skin.xml
+@@ -91,6 +91,8 @@
+       <attribute persist="true" config_key="[LateNight],expand_samplers_9-16">0</attribute>
+     <!-- Mic / Aux -->
+       <attribute persist="true" config_key="[Skin],show_microphones">0</attribute>
++    <!-- k-means DJ -->
++      <attribute persist="true" config_key="[Skin],show_kmeansdj">1</attribute>
+     <!-- Library -->
+       <attribute config_key="[Skin],show_maximized_library">0</attribute>
+       <attribute persist="true" config_key="[LateNight],max_lib_show_decks">1</attribute>
+@@ -494,6 +496,7 @@
+                         <Template src="skins:LateNight/fx_rack.xml"/>
+                         <Template src="skins:LateNight/samplers_rack.xml"/>
+                         <Template src="skins:LateNight/mic_aux_rack.xml"/>
++                        <Template src="skins:LateNight/kmeansdj_rack.xml"/>
+ 
+                         <SingletonContainer>
+                           <ObjectName>LibrarySingleton</ObjectName>
+diff --git a/res/skins/LateNight/toolbar.xml b/res/skins/LateNight/toolbar.xml
+index f5b2172..78bc5f8 100644
+--- a/res/skins/LateNight/toolbar.xml
++++ b/res/skins/LateNight/toolbar.xml
+@@ -79,6 +79,31 @@
+             <SetVariable name="ConfigKey">[Skin],show_microphones</SetVariable>
+           </Template>
+ 
++          <!-- k-means DJ: show/hide the cluster map, recommendations and transition assistant -->
++          <PushButton>
++            <Tooltip>k-means DJ：分群圖、推薦下一首、接歌助手</Tooltip>
++            <ObjectName>GuiToggleButton</ObjectName>
++            <Size>62f,20f</Size>
++            <NumberStates>2</NumberStates>
++            <RightClickIsPushButton>false</RightClickIsPushButton>
++            <State>
++              <Number>0</Number>
++              <Text>K-MEANS</Text>
++              <Unpressed scalemode="STRETCH">skins:LateNight/<Variable name="BtnScheme"/>/buttons/btn_<Variable name="BtnType"/>_<Variable name="BtnSize"/>.svg</Unpressed>
++              <Pressed scalemode="STRETCH">skins:LateNight/<Variable name="BtnScheme"/>/buttons/btn_<Variable name="BtnType"/>_<Variable name="BtnSize"/>_active.svg</Pressed>
++            </State>
++            <State>
++              <Number>1</Number>
++              <Text>K-MEANS</Text>
++              <Unpressed scalemode="STRETCH">skins:LateNight/<Variable name="BtnScheme"/>/buttons/btn_<Variable name="BtnType"/>_<Variable name="BtnSize"/>.svg</Unpressed>
++              <Pressed scalemode="STRETCH">skins:LateNight/<Variable name="BtnScheme"/>/buttons/btn_<Variable name="BtnType"/>_<Variable name="BtnSize"/>_active.svg</Pressed>
++            </State>
++            <Connection>
++              <ConfigKey persist="true">[Skin],show_kmeansdj</ConfigKey>
++              <ButtonState>LeftButton</ButtonState>
++            </Connection>
++          </PushButton>
++
+         </Children>
+         <Connection>
+           <ConfigKey>[Skin],show_maximized_library</ConfigKey>
+diff --git a/src/coreservices.cpp b/src/coreservices.cpp
+index 06cf17a..3c90587 100644
+--- a/src/coreservices.cpp
++++ b/src/coreservices.cpp
+@@ -14,6 +14,7 @@
+ #include "controllers/controllermanager.h"
+ #include "controllers/keyboard/keyboardeventfilter.h"
+ #include "database/mixxxdb.h"
++#include "kmeansdj/kmeansdjbridge.h"
+ #include "effects/effectsmanager.h"
+ #include "engine/enginemixer.h"
+ #include "library/coverartcache.h"
+@@ -584,6 +585,16 @@ void CoreServices::initialize(QApplication* pApp) {
+     // the uninitialized singleton instance!
+     m_pPlayerManager->bindToLibrary(m_pLibrary.get());
+ 
++    // k-means DJ: UDP/JSON bridge to the external clustering backend.
++    if (KmeansDjBridge::isEnabledByEnvironment()) {
++        m_pKmeansDjBridge = std::make_shared<KmeansDjBridge>(
++                m_pPlayerManager.get(),
++                m_pTrackCollectionManager.get());
++        // Start the installed Python backend (kmeansdj next to mixxx.exe).
++        m_pKmeansDjBridge->startBackendIfInstalled(
++                m_pSettingsManager->settings()->getSettingsPath());
++    }
++
+     bool musicDirAdded = false;
+ 
+     if (m_pTrackCollectionManager->internalCollection()->loadRootDirs().isEmpty()) {
+@@ -789,6 +800,9 @@ void CoreServices::finalize() {
+     m_pTrackCollectionManager->stopLibraryScan();
+     m_pLibrary->stopPendingTasks();
+ 
++    // The k-means DJ bridge refers to PlayerManager and the track collection.
++    m_pKmeansDjBridge.reset();
++
+     qDebug() << t.elapsed(false).debugMillisWithUnit() << "saving configuration";
+     m_pSettingsManager->save();
+ 
+diff --git a/src/coreservices.h b/src/coreservices.h
+index b5d5325..769012e 100644
+--- a/src/coreservices.h
++++ b/src/coreservices.h
+@@ -22,6 +22,7 @@ class TrackCollectionManager;
+ class Library;
+ class SkinControls;
+ class ControlPushButton;
++class KmeansDjBridge;
+ 
+ namespace mixxx {
+ 
+@@ -142,6 +143,7 @@ class CoreServices : public QObject {
+     std::shared_ptr<ConfigObject<ConfigValueKbd>> m_pKbdConfigEmpty;
+ 
+     std::shared_ptr<mixxx::ScreensaverManager> m_pScreensaverManager;
++    std::shared_ptr<KmeansDjBridge> m_pKmeansDjBridge;
+ 
+     std::unique_ptr<SkinControls> m_pSkinControls;
+     std::unique_ptr<ControlPushButton> m_pTouchShift;
+diff --git a/src/kmeansdj/kmeansdjbridge.cpp b/src/kmeansdj/kmeansdjbridge.cpp
+new file mode 100644
+index 0000000..6952ab4
+--- /dev/null
++++ b/src/kmeansdj/kmeansdjbridge.cpp
+@@ -0,0 +1,810 @@
++#include "kmeansdj/kmeansdjbridge.h"
++
++#include <QCoreApplication>
++#include <QDateTime>
++#include <QDir>
++#include <QFileInfo>
++#include <QProcess>
++#include <QHostAddress>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonParseError>
++#include <QNetworkDatagram>
++#include <QTimer>
++#include <QUdpSocket>
++#include <QtGlobal>
++
++#include "control/controlobject.h"
++#include "control/controlproxy.h"
++#include "kmeansdj/kmeansdjmodel.h"
++#include "library/dao/playlistdao.h"
++#include "library/trackcollection.h"
++#include "library/trackcollectionmanager.h"
++#include "mixer/playerinfo.h"
++#include "mixer/playermanager.h"
++#include "moc_kmeansdjbridge.cpp"
++#include "track/track.h"
++#include "track/trackid.h"
++#include "util/logger.h"
++
++namespace {
++
++const mixxx::Logger kLogger("KmeansDjBridge");
++
++constexpr int kProtocolVersion = 1;
++constexpr quint16 kDefaultEventPort = 9100;
++constexpr quint16 kDefaultCommandPort = 9101;
++constexpr int kStatusIntervalMillis = 5000;
++constexpr int kMaxDatagramBytes = 64 * 1024;
++constexpr int kMaxRecommendations = 100;
++constexpr int kPositionIntervalMillis = 100;
++constexpr int kArmTickMillis = 2;
++
++// Default playlist name, written with escapes so the source stays ASCII
++// (MSVC on a non-UTF-8 code page, e.g. Big5, would misread UTF-8 bytes).
++const QString kDefaultPlaylistName = QStringLiteral("k-means \u63A8\u85A6");
++
++quint16 portFromEnvironment(const char* name, quint16 fallback) {
++    bool ok = false;
++    const int value = qEnvironmentVariableIntValue(name, &ok);
++    if (ok && value > 0 && value < 65536) {
++        return static_cast<quint16>(value);
++    }
++    return fallback;
++}
++
++} // namespace
++
++QPointer<KmeansDjBridge> KmeansDjBridge::s_pInstance;
++
++// static
++KmeansDjBridge* KmeansDjBridge::instance() {
++    return s_pInstance.data();
++}
++
++// static
++bool KmeansDjBridge::isEnabledByEnvironment() {
++    if (!qEnvironmentVariableIsSet("MIXXX_KMEANSDJ")) {
++        return true;
++    }
++    const QByteArray value = qgetenv("MIXXX_KMEANSDJ").trimmed().toLower();
++    return !(value == "0" || value == "false" || value == "off" || value == "no");
++}
++
++KmeansDjBridge::KmeansDjBridge(PlayerManager* pPlayerManager,
++        TrackCollectionManager* pTrackCollectionManager,
++        QObject* pParent)
++        : QObject(pParent),
++          m_pPlayerManager(pPlayerManager),
++          m_pTrackCollectionManager(pTrackCollectionManager),
++          m_pSocket(new QUdpSocket(this)),
++          m_pStatusTimer(new QTimer(this)),
++          m_eventPort(portFromEnvironment("MIXXX_KMEANSDJ_EVENT_PORT", kDefaultEventPort)),
++          m_commandPort(portFromEnvironment(
++                  "MIXXX_KMEANSDJ_COMMAND_PORT", kDefaultCommandPort)),
++          m_recommendationPlaylistId(-1),
++          m_pPositionTimer(new QTimer(this)),
++          m_pArmTimer(new QTimer(this)),
++          m_lastPositionsHadPlayback(false),
++          m_pModel(new kmeansdj::Model(this)),
++          m_lastBackendMillis(-1),
++          m_pBackend(nullptr),
++          m_backendState(BackendState::Unknown) {
++    s_pInstance = this;
++    // Commands are only accepted on the loopback interface.
++    if (m_pSocket->bind(QHostAddress::LocalHost, m_commandPort)) {
++        kLogger.info() << "listening for commands on 127.0.0.1:" << m_commandPort
++                       << ", sending events to 127.0.0.1:" << m_eventPort;
++    } else {
++        kLogger.warning() << "could not bind 127.0.0.1:" << m_commandPort
++                          << m_pSocket->errorString()
++                          << "- events are still sent, but commands are ignored";
++    }
++    connect(m_pSocket, &QUdpSocket::readyRead, this, &KmeansDjBridge::slotReadCommands);
++
++    PlayerInfo& playerInfo = PlayerInfo::instance();
++    connect(&playerInfo,
++            &PlayerInfo::currentPlayingTrackChanged,
++            this,
++            &KmeansDjBridge::slotCurrentPlayingTrackChanged);
++    connect(&playerInfo,
++            &PlayerInfo::trackChanged,
++            this,
++            &KmeansDjBridge::slotTrackChanged);
++
++    connect(m_pStatusTimer, &QTimer::timeout, this, &KmeansDjBridge::slotSendStatus);
++    m_pStatusTimer->start(kStatusIntervalMillis);
++
++    connect(m_pPositionTimer, &QTimer::timeout, this, &KmeansDjBridge::slotSendPositions);
++    m_pPositionTimer->start(kPositionIntervalMillis);
++
++    // Precise timer: the leader position is polled every 2 ms while armed.
++    m_pArmTimer->setTimerType(Qt::PreciseTimer);
++    m_pArmTimer->setInterval(kArmTickMillis);
++    connect(m_pArmTimer, &QTimer::timeout, this, &KmeansDjBridge::slotArmTick);
++
++    send(statusPayload(QStringLiteral("hello")));
++}
++
++KmeansDjBridge::~KmeansDjBridge() {
++    s_pInstance = nullptr;
++    m_pStatusTimer->stop();
++    m_pPositionTimer->stop();
++    m_pArmTimer->stop();
++    send(QJsonObject{{QStringLiteral("type"), QStringLiteral("bye")}});
++    if (m_pBackend && m_pBackend->state() != QProcess::NotRunning) {
++        // The backend shuts down cleanly on "bye"; give it a moment to save.
++        m_pBackend->disconnect(this);
++        if (!m_pBackend->waitForFinished(3000)) {
++            kLogger.warning() << "backend did not exit, killing it";
++            m_pBackend->kill();
++            m_pBackend->waitForFinished(1000);
++        }
++    }
++}
++
++void KmeansDjBridge::startBackendIfInstalled(const QString& settingsPath) {
++    if (qEnvironmentVariable("MIXXX_KMEANSDJ_AUTOSTART") == QStringLiteral("0")) {
++        m_backendState = BackendState::Disabled;
++        kLogger.info() << "backend autostart disabled (MIXXX_KMEANSDJ_AUTOSTART=0)";
++        return;
++    }
++    QString home = qEnvironmentVariable("KMEANSDJ_HOME");
++    if (home.isEmpty()) {
++        home = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("kmeansdj"));
++    }
++    const QDir dir(home);
++#ifdef Q_OS_WIN
++    const QString python = dir.filePath(QStringLiteral("python/Scripts/python.exe"));
++#else
++    const QString python = dir.filePath(QStringLiteral("python/bin/python3"));
++#endif
++    if (!QFileInfo::exists(dir.filePath(QStringLiteral("backend/server.py"))) ||
++            !QFileInfo::exists(python)) {
++        m_backendState = BackendState::NotInstalled;
++        kLogger.info() << "no installed backend in" << home;
++        return;
++    }
++    // A backend that is already running (e.g. started by hand while
++    // developing) owns the event port. Use that one instead.
++    {
++        QUdpSocket probe;
++        if (!probe.bind(QHostAddress::LocalHost, m_eventPort, QAbstractSocket::DontShareAddress)) {
++            m_backendState = BackendState::External;
++            kLogger.info() << "a backend is already running on port" << m_eventPort;
++            return;
++        }
++    }
++
++    const QString dataDir = QDir(settingsPath).filePath(QStringLiteral("kmeansdj"));
++    QDir().mkpath(dataDir);
++    m_backendLogPath = QDir(dataDir).filePath(QStringLiteral("backend.log"));
++
++    m_pBackend = new QProcess(this);
++    m_pBackend->setWorkingDirectory(home);
++    m_pBackend->setProgram(python);
++    m_pBackend->setArguments({QStringLiteral("-m"),
++            QStringLiteral("backend.server"),
++            QStringLiteral("--auto-k"),
++            QStringLiteral("--db"),
++            QDir(settingsPath).filePath(QStringLiteral("mixxxdb.sqlite")),
++            QStringLiteral("--data-dir"),
++            dataDir,
++            QStringLiteral("--parent-pid"),
++            QString::number(QCoreApplication::applicationPid()),
++            QStringLiteral("--bridge-port"),
++            QString::number(m_eventPort),
++            QStringLiteral("--mixxx-port"),
++            QString::number(m_commandPort)});
++    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
++    env.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
++    env.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8"));
++    env.insert(QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1"));
++    m_pBackend->setProcessEnvironment(env);
++    m_pBackend->setProcessChannelMode(QProcess::MergedChannels);
++    m_pBackend->setStandardOutputFile(m_backendLogPath, QIODevice::Truncate);
++#ifdef Q_OS_WIN
++    // No console window for the backend.
++    m_pBackend->setCreateProcessArgumentsModifier(
++            [](QProcess::CreateProcessArguments* pArgs) {
++                pArgs->flags |= 0x08000000; // CREATE_NO_WINDOW
++            });
++#endif
++    connect(m_pBackend,
++            &QProcess::finished,
++            this,
++            [this](int exitCode, QProcess::ExitStatus status) {
++                kLogger.warning() << "backend exited, code" << exitCode << "status" << status
++                                  << "- see" << m_backendLogPath;
++                m_backendState = BackendState::Failed;
++            });
++    connect(m_pBackend, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            kLogger.warning() << "backend failed to start:" << m_pBackend->errorString();
++            m_backendState = BackendState::Failed;
++        }
++    });
++    m_backendState = BackendState::Started;
++    kLogger.info() << "starting backend" << python << "in" << home << "log:" << m_backendLogPath;
++    m_pBackend->start();
++}
++
++void KmeansDjBridge::send(const QJsonObject& message) {
++    const QByteArray data = QJsonDocument(message).toJson(QJsonDocument::Compact);
++    m_pSocket->writeDatagram(data, QHostAddress::LocalHost, m_eventPort);
++}
++
++QJsonObject KmeansDjBridge::trackToJson(const TrackPointer& pTrack) const {
++    if (!pTrack) {
++        return QJsonObject();
++    }
++    QJsonObject json;
++    const QVariant id = pTrack->getId().toVariant();
++    json.insert(QStringLiteral("id"), id.isValid() ? QJsonValue(id.toInt()) : QJsonValue());
++    json.insert(QStringLiteral("title"), pTrack->getTitle());
++    json.insert(QStringLiteral("artist"), pTrack->getArtist());
++    json.insert(QStringLiteral("location"), pTrack->getLocation());
++    json.insert(QStringLiteral("bpm"), pTrack->getBpm());
++    json.insert(QStringLiteral("keyId"), static_cast<int>(pTrack->getKey()));
++    json.insert(QStringLiteral("keyText"), pTrack->getKeyText());
++    return json;
++}
++
++bool KmeansDjBridge::isDeckGroup(const QString& group) const {
++    const int numDecks = m_pPlayerManager->numberOfDecks();
++    for (int i = 0; i < numDecks; ++i) {
++        if (PlayerManager::groupForDeck(i) == group) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool KmeansDjBridge::isDeckPlaying(const QString& group) const {
++    ControlObject* pPlay = ControlObject::getControl(ConfigKey(group, QStringLiteral("play")));
++    return pPlay && pPlay->get() > 0.0;
++}
++
++QString KmeansDjBridge::currentDeckGroup() const {
++    const int deck = PlayerInfo::instance().getCurrentPlayingDeck();
++    return deck >= 0 ? PlayerManager::groupForDeck(deck) : QString();
++}
++
++QJsonObject KmeansDjBridge::statusPayload(const QString& type) const {
++    QJsonArray decks;
++    const int numDecks = m_pPlayerManager->numberOfDecks();
++    for (int i = 0; i < numDecks; ++i) {
++        const QString group = PlayerManager::groupForDeck(i);
++        const TrackPointer pTrack = PlayerInfo::instance().getTrackInfo(group);
++        QJsonObject deck;
++        deck.insert(QStringLiteral("deck"), group);
++        deck.insert(QStringLiteral("playing"), isDeckPlaying(group));
++        deck.insert(QStringLiteral("track"), pTrack ? QJsonValue(trackToJson(pTrack)) : QJsonValue());
++        decks.append(deck);
++    }
++    const QString current = currentDeckGroup();
++    return QJsonObject{
++            {QStringLiteral("type"), type},
++            {QStringLiteral("version"), kProtocolVersion},
++            {QStringLiteral("decks"), decks},
++            {QStringLiteral("currentDeck"), current.isEmpty() ? QJsonValue() : QJsonValue(current)},
++            {QStringLiteral("armed"), armedJson()},
++    };
++}
++
++void KmeansDjBridge::slotSendStatus() {
++    send(statusPayload(QStringLiteral("status")));
++}
++
++void KmeansDjBridge::slotCurrentPlayingTrackChanged(TrackPointer pTrack) {
++    const QString deck = currentDeckGroup();
++    send(QJsonObject{
++            {QStringLiteral("type"), QStringLiteral("now_playing")},
++            {QStringLiteral("deck"), deck.isEmpty() ? QJsonValue() : QJsonValue(deck)},
++            {QStringLiteral("track"), pTrack ? QJsonValue(trackToJson(pTrack)) : QJsonValue()},
++    });
++}
++
++void KmeansDjBridge::slotTrackChanged(
++        const QString& group, TrackPointer pNewTrack, TrackPointer pOldTrack) {
++    Q_UNUSED(pOldTrack);
++    if (!isDeckGroup(group)) {
++        return; // ignore samplers and preview decks
++    }
++    send(QJsonObject{
++            {QStringLiteral("type"), QStringLiteral("loaded")},
++            {QStringLiteral("deck"), group},
++            {QStringLiteral("track"), pNewTrack ? QJsonValue(trackToJson(pNewTrack)) : QJsonValue()},
++    });
++}
++
++void KmeansDjBridge::slotReadCommands() {
++    while (m_pSocket->hasPendingDatagrams()) {
++        const QNetworkDatagram datagram = m_pSocket->receiveDatagram(kMaxDatagramBytes);
++        if (!datagram.isValid() || !datagram.senderAddress().isLoopback()) {
++            continue;
++        }
++        QJsonParseError error;
++        const QJsonDocument doc = QJsonDocument::fromJson(datagram.data(), &error);
++        if (error.error != QJsonParseError::NoError || !doc.isObject()) {
++            reply(QStringLiteral("error"), QJsonObject(), QStringLiteral("invalid JSON"));
++            continue;
++        }
++        m_lastBackendMillis = QDateTime::currentMSecsSinceEpoch();
++        handleCommand(doc.object());
++    }
++}
++
++double KmeansDjBridge::secondsSinceBackend() const {
++    if (m_lastBackendMillis < 0) {
++        return -1.0;
++    }
++    return (QDateTime::currentMSecsSinceEpoch() - m_lastBackendMillis) / 1000.0;
++}
++
++void KmeansDjBridge::sendUiAction(const QString& action, const QJsonObject& data) {
++    QJsonObject message = data;
++    message.insert(QStringLiteral("type"), QStringLiteral("ui"));
++    message.insert(QStringLiteral("action"), action);
++    send(message);
++}
++
++QString KmeansDjBridge::loadToFreeDeck(int trackId) {
++    const TrackId id{QVariant(trackId)};
++    if (!id.isValid()) {
++        return QStringLiteral("invalid track");
++    }
++    const QString deck = pickDeckForLoading();
++    if (deck.isEmpty()) {
++        return QStringLiteral("no free deck");
++    }
++    const TrackPointer pTrack = m_pTrackCollectionManager->getTrackById(id);
++    if (!pTrack) {
++        return QStringLiteral("track not found");
++    }
++    kLogger.info() << "UI: loading track" << id << "into" << deck;
++    m_pPlayerManager->slotLoadTrackToPlayer(pTrack, deck, false);
++    return QString();
++}
++
++QString KmeansDjBridge::trackDescription(int trackId) {
++    auto it = m_descriptions.constFind(trackId);
++    if (it != m_descriptions.constEnd()) {
++        return it.value();
++    }
++    QString text = QStringLiteral("#") + QString::number(trackId);
++    const TrackPointer pTrack = m_pTrackCollectionManager->getTrackById(TrackId(QVariant(trackId)));
++    if (pTrack) {
++        text = pTrack->getTitle();
++        if (!pTrack->getArtist().isEmpty()) {
++            text += QStringLiteral(" - ") + pTrack->getArtist();
++        }
++    }
++    if (m_descriptions.size() > 5000) {
++        m_descriptions.clear();
++    }
++    m_descriptions.insert(trackId, text);
++    return text;
++}
++
++void KmeansDjBridge::cancelArmFromUi() {
++    cancelArm(QStringLiteral("cancelled by user"));
++}
++
++int KmeansDjBridge::deckTrackNumber(const QString& group) const {
++    const QVariant id = deckTrackId(group);
++    return id.isValid() ? id.toInt() : -1;
++}
++
++void KmeansDjBridge::reply(
++        const QString& type, const QJsonObject& command, const QString& message) {
++    QJsonObject out{
++            {QStringLiteral("type"), type},
++            {QStringLiteral("cmd"), command.value(QStringLiteral("cmd"))},
++            {QStringLiteral("message"), message},
++    };
++    for (const auto& key : {QStringLiteral("requestId"),
++                 QStringLiteral("trackId"),
++                 QStringLiteral("deck")}) {
++        if (command.contains(key)) {
++            out.insert(key, command.value(key));
++        }
++    }
++    send(out);
++}
++
++void KmeansDjBridge::handleCommand(const QJsonObject& command) {
++    const QString cmd = command.value(QStringLiteral("cmd")).toString();
++    if (cmd == QStringLiteral("ping")) {
++        send(statusPayload(QStringLiteral("status")));
++    } else if (cmd == QStringLiteral("load")) {
++        handleLoad(command);
++    } else if (cmd == QStringLiteral("set_recommendations")) {
++        handleSetRecommendations(command);
++    } else if (cmd == QStringLiteral("prepare")) {
++        handlePrepare(command);
++    } else if (cmd == QStringLiteral("arm")) {
++        handleArm(command);
++    } else if (m_pModel->handle(command)) {
++        // ui_* data for the in-app widgets
++    } else if (cmd == QStringLiteral("cancel_arm")) {
++        if (m_arm.active) {
++            cancelArm(QStringLiteral("cancelled by user"));
++        } else {
++            reply(QStringLiteral("ack"), command, QStringLiteral("nothing armed"));
++        }
++    } else {
++        reply(QStringLiteral("error"), command, QStringLiteral("unknown command"));
++    }
++}
++
++QString KmeansDjBridge::pickDeckForLoading() const {
++    const QString current = currentDeckGroup();
++    QString fallback;
++    const int numDecks = m_pPlayerManager->numberOfDecks();
++    for (int i = 0; i < numDecks; ++i) {
++        const QString group = PlayerManager::groupForDeck(i);
++        if (group == current || isDeckPlaying(group)) {
++            continue;
++        }
++        if (!PlayerInfo::instance().getTrackInfo(group)) {
++            return group; // an empty, stopped deck is the best choice
++        }
++        if (fallback.isEmpty()) {
++            fallback = group;
++        }
++    }
++    return fallback;
++}
++
++void KmeansDjBridge::handleLoad(const QJsonObject& command) {
++    const QJsonValue idValue = command.value(QStringLiteral("trackId"));
++    if (!idValue.isDouble()) {
++        reply(QStringLiteral("error"), command, QStringLiteral("trackId missing"));
++        return;
++    }
++    const TrackId trackId(QVariant(idValue.toInt()));
++    if (!trackId.isValid()) {
++        reply(QStringLiteral("error"), command, QStringLiteral("invalid trackId"));
++        return;
++    }
++
++    QString deck = command.value(QStringLiteral("deck")).toString(QStringLiteral("auto"));
++    const bool force = command.value(QStringLiteral("force")).toBool(false);
++    if (deck == QStringLiteral("auto")) {
++        deck = pickDeckForLoading();
++        if (deck.isEmpty()) {
++            reply(QStringLiteral("error"), command, QStringLiteral("no free deck"));
++            return;
++        }
++    } else if (!isDeckGroup(deck)) {
++        reply(QStringLiteral("error"), command, QStringLiteral("unknown deck"));
++        return;
++    } else if (isDeckPlaying(deck) && !force) {
++        reply(QStringLiteral("error"), command, QStringLiteral("deck is playing"));
++        return;
++    }
++
++    const TrackPointer pTrack = m_pTrackCollectionManager->getTrackById(trackId);
++    if (!pTrack) {
++        reply(QStringLiteral("error"), command, QStringLiteral("track not found"));
++        return;
++    }
++
++    const bool play = command.value(QStringLiteral("play")).toBool(false);
++    kLogger.info() << "loading track" << trackId << "into" << deck;
++    m_pPlayerManager->slotLoadTrackToPlayer(pTrack, deck, play);
++
++    QJsonObject ack = command;
++    ack.insert(QStringLiteral("deck"), deck);
++    reply(QStringLiteral("ack"), ack, QStringLiteral("loading"));
++}
++
++void KmeansDjBridge::handleSetRecommendations(const QJsonObject& command) {
++    QList<TrackId> trackIds;
++    const QJsonArray ids = command.value(QStringLiteral("trackIds")).toArray();
++    for (const QJsonValue& value : ids) {
++        if (!value.isDouble()) {
++            continue;
++        }
++        const TrackId trackId(QVariant(value.toInt()));
++        if (trackId.isValid() && !trackIds.contains(trackId)) {
++            trackIds.append(trackId);
++        }
++        if (trackIds.size() >= kMaxRecommendations) {
++            break;
++        }
++    }
++
++    QString name = command.value(QStringLiteral("playlist")).toString().trimmed();
++    if (name.isEmpty()) {
++        name = kDefaultPlaylistName;
++    }
++
++    PlaylistDAO& playlistDao = m_pTrackCollectionManager->internalCollection()->getPlaylistDAO();
++    int playlistId = playlistDao.getPlaylistIdFromName(name);
++    if (playlistId < 0) {
++        playlistId = playlistDao.createPlaylist(name);
++        if (playlistId < 0) {
++            reply(QStringLiteral("error"), command, QStringLiteral("cannot create playlist"));
++            return;
++        }
++        kLogger.info() << "created playlist" << name;
++    } else if (playlistDao.getHiddenType(playlistId) != PlaylistDAO::PLHT_NOT_HIDDEN) {
++        // Never touch Auto DJ or history playlists, even if a name happens to match.
++        reply(QStringLiteral("error"), command, QStringLiteral("playlist name is reserved"));
++        return;
++    }
++
++    const int currentSize = playlistDao.getMaxPosition(playlistId);
++    const bool unchanged = playlistId == m_recommendationPlaylistId &&
++            trackIds == m_lastRecommendations && currentSize == trackIds.size();
++    if (!unchanged) {
++        // Replace the whole content. Positions are 1-based.
++        if (currentSize > 0) {
++            QList<int> positions;
++            positions.reserve(currentSize);
++            for (int position = 1; position <= currentSize; ++position) {
++                positions.append(position);
++            }
++            playlistDao.removeTracksFromPlaylist(playlistId, positions);
++        }
++        if (!trackIds.isEmpty()) {
++            playlistDao.appendTracksToPlaylist(trackIds, playlistId);
++        }
++    }
++    // Locked = protected against accidental edits in the GUI. The DAO itself
++    // does not check the lock, so the bridge can still update it.
++    if (!playlistDao.isPlaylistLocked(playlistId)) {
++        playlistDao.setPlaylistLocked(playlistId, true);
++    }
++    m_recommendationPlaylistId = playlistId;
++    m_lastRecommendations = trackIds;
++
++    QJsonObject ack = command;
++    ack.remove(QStringLiteral("trackIds"));
++    reply(QStringLiteral("ack"),
++            ack,
++            unchanged ? QStringLiteral("unchanged")
++                      : QStringLiteral("updated %1 tracks").arg(trackIds.size()));
++}
++
++// ---------------------------------------------------------------- transition assistant
++
++double KmeansDjBridge::controlValue(const QString& group, const QString& item) const {
++    ControlObject* pControl = ControlObject::getControl(
++            ConfigKey(group, item), ControlFlag::AllowMissingOrInvalid);
++    return pControl ? pControl->get() : 0.0;
++}
++
++void KmeansDjBridge::setControl(const QString& group, const QString& item, double value) const {
++    // Go through a ControlProxy, like skins and controller mappings do.
++    // ControlObject::set() from the owner side does not notify the engine
++    // (e.g. a "playposition" change would not seek), because ControlObject
++    // only re-emits changes that it did not originate itself.
++    ControlProxy proxy(ConfigKey(group, item), nullptr, ControlFlag::AllowMissingOrInvalid);
++    if (proxy.valid()) {
++        proxy.set(value);
++    }
++}
++
++double KmeansDjBridge::deckPositionSec(const QString& group) const {
++    // playposition is the fraction of the whole track, duration is in seconds.
++    return controlValue(group, QStringLiteral("playposition")) *
++            controlValue(group, QStringLiteral("duration"));
++}
++
++QVariant KmeansDjBridge::deckTrackId(const QString& group) const {
++    const TrackPointer pTrack = PlayerInfo::instance().getTrackInfo(group);
++    return pTrack ? pTrack->getId().toVariant() : QVariant();
++}
++
++QJsonValue KmeansDjBridge::armedJson() const {
++    if (!m_arm.active) {
++        return QJsonValue();
++    }
++    return QJsonObject{
++            {QStringLiteral("deck"), m_arm.deck},
++            {QStringLiteral("leader"), m_arm.leader},
++            {QStringLiteral("atSec"), m_arm.atSec},
++    };
++}
++
++void KmeansDjBridge::slotSendPositions() {
++    QJsonArray decks;
++    bool anyPlayback = false;
++    const int numDecks = m_pPlayerManager->numberOfDecks();
++    for (int i = 0; i < numDecks; ++i) {
++        const QString group = PlayerManager::groupForDeck(i);
++        const double duration = controlValue(group, QStringLiteral("duration"));
++        if (duration <= 0.0) {
++            continue; // no track loaded
++        }
++        const bool playing = isDeckPlaying(group);
++        anyPlayback = anyPlayback || playing;
++        const QVariant trackId = deckTrackId(group);
++        decks.append(QJsonObject{
++                {QStringLiteral("deck"), group},
++                {QStringLiteral("pos"), deckPositionSec(group)},
++                {QStringLiteral("duration"), duration},
++                {QStringLiteral("playing"), playing},
++                {QStringLiteral("bpm"), controlValue(group, QStringLiteral("bpm"))},
++                {QStringLiteral("trackId"),
++                        trackId.isValid() ? QJsonValue(trackId.toInt()) : QJsonValue()},
++        });
++    }
++    // Keep streaming while something plays or is armed, plus one final
++    // update right after playback stopped.
++    if (anyPlayback || m_arm.active || m_lastPositionsHadPlayback) {
++        const QString current = currentDeckGroup();
++        send(QJsonObject{
++                {QStringLiteral("type"), QStringLiteral("positions")},
++                {QStringLiteral("decks"), decks},
++                {QStringLiteral("currentDeck"),
++                        current.isEmpty() ? QJsonValue() : QJsonValue(current)},
++                {QStringLiteral("armed"), armedJson()},
++        });
++    }
++    m_lastPositionsHadPlayback = anyPlayback;
++}
++
++void KmeansDjBridge::handlePrepare(const QJsonObject& command) {
++    const QString deck = command.value(QStringLiteral("deck")).toString();
++    if (!isDeckGroup(deck)) {
++        reply(QStringLiteral("error"), command, QStringLiteral("unknown deck"));
++        return;
++    }
++    const double duration = controlValue(deck, QStringLiteral("duration"));
++    if (duration <= 0.0) {
++        reply(QStringLiteral("error"), command, QStringLiteral("track not loaded"));
++        return;
++    }
++    if (isDeckPlaying(deck) && !command.value(QStringLiteral("force")).toBool(false)) {
++        reply(QStringLiteral("error"), command, QStringLiteral("deck is playing"));
++        return;
++    }
++    const QJsonValue positionValue = command.value(QStringLiteral("positionSec"));
++    const double positionSec = positionValue.toDouble(-1.0);
++    if (!positionValue.isDouble() || positionSec < 0.0 || positionSec >= duration) {
++        reply(QStringLiteral("error"), command, QStringLiteral("position out of range"));
++        return;
++    }
++
++    if (m_arm.active && m_arm.deck == deck) {
++        cancelArm(QStringLiteral("deck re-prepared"));
++    }
++    if (command.value(QStringLiteral("quantize")).toBool(true)) {
++        // With quantize on, Mixxx phase-aligns the deck when play is pressed.
++        setControl(deck, QStringLiteral("quantize"), 1.0);
++    }
++    setControl(deck, QStringLiteral("playposition"), positionSec / duration);
++
++    if (command.value(QStringLiteral("sync")).toBool(true)) {
++        // Enable sync lock on the playing deck first, so that it stays the
++        // tempo leader and the stopped deck follows it.
++        const QString leader = currentDeckGroup();
++        if (!leader.isEmpty() && leader != deck &&
++                controlValue(leader, QStringLiteral("sync_enabled")) < 0.5) {
++            setControl(leader, QStringLiteral("sync_enabled"), 1.0);
++        }
++        setControl(deck, QStringLiteral("sync_enabled"), 1.0);
++    }
++    reply(QStringLiteral("prepared"), command, QStringLiteral("ready"));
++}
++
++void KmeansDjBridge::handleArm(const QJsonObject& command) {
++    const QString deck = command.value(QStringLiteral("deck")).toString();
++    QString leader = command.value(QStringLiteral("leader")).toString();
++    if (leader.isEmpty()) {
++        leader = currentDeckGroup();
++    }
++    const QJsonValue atValue = command.value(QStringLiteral("atSec"));
++    if (!isDeckGroup(deck) || !isDeckGroup(leader) || deck == leader) {
++        reply(QStringLiteral("error"), command, QStringLiteral("unknown deck"));
++        return;
++    }
++    if (!atValue.isDouble()) {
++        reply(QStringLiteral("error"), command, QStringLiteral("atSec missing"));
++        return;
++    }
++    if (!isDeckPlaying(leader)) {
++        reply(QStringLiteral("error"), command, QStringLiteral("leader is not playing"));
++        return;
++    }
++    if (controlValue(deck, QStringLiteral("duration")) <= 0.0) {
++        reply(QStringLiteral("error"), command, QStringLiteral("track not loaded"));
++        return;
++    }
++    if (isDeckPlaying(deck)) {
++        reply(QStringLiteral("error"), command, QStringLiteral("deck is playing"));
++        return;
++    }
++    const double atSec = atValue.toDouble();
++    const double leaderPos = deckPositionSec(leader);
++    if (leaderPos >= atSec) {
++        reply(QStringLiteral("error"), command, QStringLiteral("boundary already passed"));
++        return;
++    }
++    if (m_arm.active) {
++        cancelArm(QStringLiteral("replaced by a new arm command"));
++    }
++    m_arm.active = true;
++    m_arm.deck = deck;
++    m_arm.leader = leader;
++    m_arm.atSec = atSec;
++    m_arm.windowSec = command.value(QStringLiteral("windowSec")).toDouble(0.25);
++    m_arm.leaderTrackId = deckTrackId(leader);
++    m_arm.requestId = command.value(QStringLiteral("requestId"));
++    m_pArmTimer->start();
++
++    QJsonObject ack = command;
++    ack.insert(QStringLiteral("leader"), leader);
++    ack.insert(QStringLiteral("leaderPos"), leaderPos);
++    reply(QStringLiteral("armed"), ack, QStringLiteral("waiting for boundary"));
++    emit armChanged();
++}
++
++void KmeansDjBridge::cancelArm(const QString& reason) {
++    m_pArmTimer->stop();
++    if (!m_arm.active) {
++        return;
++    }
++    m_arm.active = false;
++    QJsonObject message{
++            {QStringLiteral("type"), QStringLiteral("cancelled")},
++            {QStringLiteral("deck"), m_arm.deck},
++            {QStringLiteral("leader"), m_arm.leader},
++            {QStringLiteral("atSec"), m_arm.atSec},
++            {QStringLiteral("reason"), reason},
++    };
++    if (!m_arm.requestId.isUndefined()) {
++        message.insert(QStringLiteral("requestId"), m_arm.requestId);
++    }
++    send(message);
++    emit armChanged();
++}
++
++void KmeansDjBridge::slotArmTick() {
++    if (!m_arm.active) {
++        m_pArmTimer->stop();
++        return;
++    }
++    if (!isDeckPlaying(m_arm.leader)) {
++        cancelArm(QStringLiteral("leader stopped"));
++        return;
++    }
++    if (deckTrackId(m_arm.leader) != m_arm.leaderTrackId) {
++        cancelArm(QStringLiteral("leader track changed"));
++        return;
++    }
++    if (isDeckPlaying(m_arm.deck)) {
++        cancelArm(QStringLiteral("deck was started manually"));
++        return;
++    }
++    const double leaderPos = deckPositionSec(m_arm.leader);
++    if (leaderPos < m_arm.atSec) {
++        return;
++    }
++    if (leaderPos - m_arm.atSec > m_arm.windowSec) {
++        // e.g. the leader jumped (loop, seek): do not start at a random place.
++        cancelArm(QStringLiteral("boundary missed"));
++        return;
++    }
++    // Press play. Quantize makes Mixxx align the phase to the leader.
++    setControl(m_arm.deck, QStringLiteral("play"), 1.0);
++    m_pArmTimer->stop();
++    m_arm.active = false;
++    QJsonObject message{
++            {QStringLiteral("type"), QStringLiteral("launched")},
++            {QStringLiteral("deck"), m_arm.deck},
++            {QStringLiteral("leader"), m_arm.leader},
++            {QStringLiteral("atSec"), m_arm.atSec},
++            {QStringLiteral("leaderPos"), leaderPos},
++            {QStringLiteral("lateMs"), (leaderPos - m_arm.atSec) * 1000.0},
++    };
++    if (!m_arm.requestId.isUndefined()) {
++        message.insert(QStringLiteral("requestId"), m_arm.requestId);
++    }
++    send(message);
++    emit armChanged();
++}
+diff --git a/src/kmeansdj/kmeansdjbridge.h b/src/kmeansdj/kmeansdjbridge.h
+new file mode 100644
+index 0000000..b69275c
+--- /dev/null
++++ b/src/kmeansdj/kmeansdjbridge.h
+@@ -0,0 +1,197 @@
++#pragma once
++
++#include <QHash>
++#include <QJsonObject>
++#include <QList>
++#include <QObject>
++#include <QPointer>
++#include <QString>
++
++#include "track/track_decl.h"
++#include "track/trackid.h"
++
++class QUdpSocket;
++class QTimer;
++class PlayerManager;
++class TrackCollectionManager;
++class QProcess;
++
++namespace kmeansdj {
++class Model;
++} // namespace kmeansdj
++
++/// k-means DJ bridge
++///
++/// A tiny UDP/JSON bridge between Mixxx and the external k-means DJ backend.
++/// Both sockets only use the loopback interface (127.0.0.1).
++///
++/// Mixxx -> backend (default port 9100), one JSON object per datagram:
++///   {"type":"hello",       "version":1, "decks":[...], "currentDeck":"[Channel1]"}
++///   {"type":"status",      "decks":[...], "currentDeck":"[Channel1]"}      (every 5 s)
++///   {"type":"now_playing", "deck":"[Channel1]", "track":{...}}
++///   {"type":"loaded",      "deck":"[Channel2]", "track":{...}}
++///   {"type":"ack" | "error", "cmd":"load", ...}
++///
++/// backend -> Mixxx (default port 9101):
++///   {"cmd":"ping"}
++///   {"cmd":"load", "trackId":123, "deck":"auto" | "[Channel2]", "play":false, "force":false}
++///   {"cmd":"set_recommendations", "trackIds":[12, 7, 33], "playlist":"..."}
++///   {"cmd":"prepare", "deck":"[Channel2]", "positionSec":61.9, "sync":true}
++///   {"cmd":"arm", "deck":"[Channel2]", "atSec":93.4, "leader":"[Channel1]"}
++///   {"cmd":"cancel_arm"}
++///
++/// Transition assistant:
++///   "prepare" seeks a stopped deck to an entry point (e.g. the first downbeat
++///   of a phrase) and enables quantize and sync lock (also on the playing
++///   deck, so the stopped deck follows its tempo).
++///   "arm" then watches the playing ("leader") deck and presses play on the
++///   prepared deck as soon as the leader reaches atSec (a phrase boundary in
++///   track time). Because quantize is on, Mixxx phase-aligns the deck on play,
++///   so firing within a few milliseconds of the boundary is enough to land the
++///   two phrases exactly on top of each other.
++///   While anything is playing, positions are streamed 10 times per second:
++///   {"type":"positions", "decks":[{"deck":..., "pos":s, "duration":s,
++///    "playing":b, "bpm":x, "trackId":n}], "currentDeck":..., "armed":{...}}  (default: "k-means" + U+63A8 U+85A6)
++///
++/// "set_recommendations" replaces the contents of a locked playlist (created on
++/// demand) so the recommendations show up in the library sidebar, where they
++/// can be browsed and loaded with a controller like any other playlist.
++///
++/// "auto" picks a deck that is not playing, preferring an empty deck and never
++/// the deck that is currently on air. A playing deck is only replaced with
++/// "force":true.
++///
++/// Ports can be changed with the environment variables
++/// MIXXX_KMEANSDJ_EVENT_PORT and MIXXX_KMEANSDJ_COMMAND_PORT.
++/// Set MIXXX_KMEANSDJ=0 to disable the bridge.
++///
++/// In-app UI (skin node <KmeansDJ> and the phrase band on WOverview):
++///   backend -> Mixxx: ui_map (chunked), ui_tree, ui_structure, ui_assist,
++///   ui_message; stored in kmeansdj::Model and drawn by the widgets.
++///   Mixxx -> backend: {"type":"ui","action":"set_k"|"auto_k"|
++///   "select_target"|"launch"|"refresh", ...}
++class KmeansDjBridge : public QObject {
++    Q_OBJECT
++  public:
++    KmeansDjBridge(PlayerManager* pPlayerManager,
++            TrackCollectionManager* pTrackCollectionManager,
++            QObject* pParent = nullptr);
++    ~KmeansDjBridge() override;
++
++    static bool isEnabledByEnvironment();
++    /// The running bridge, or nullptr if it is disabled or already gone.
++    static KmeansDjBridge* instance();
++
++    /// Starts the installed backend (folder "kmeansdj" next to mixxx.exe, or
++    /// $KMEANSDJ_HOME) unless one is already running, e.g. a development
++    /// backend started by hand. Set MIXXX_KMEANSDJ_AUTOSTART=0 to disable.
++    /// The backend exits by itself when Mixxx quits or disappears.
++    void startBackendIfInstalled(const QString& settingsPath);
++
++    enum class BackendState {
++        Unknown,       // nothing tried yet
++        Disabled,      // MIXXX_KMEANSDJ_AUTOSTART=0
++        NotInstalled,  // no kmeansdj folder with a Python environment
++        External,      // a backend was already running; we use that one
++        Started,       // started by Mixxx
++        Failed,        // could not start or exited unexpectedly
++    };
++    BackendState backendState() const {
++        return m_backendState;
++    }
++    /// Where the backend writes its log (when started by Mixxx).
++    QString backendLogPath() const {
++        return m_backendLogPath;
++    }
++
++    kmeansdj::Model* model() const {
++        return m_pModel;
++    }
++
++    /// Sends a UI action from the in-app widgets to the backend.
++    void sendUiAction(const QString& action, const QJsonObject& data = QJsonObject());
++    /// Loads a track into a deck that is not playing (never the deck on air).
++    /// Returns an empty string on success, otherwise an error message.
++    QString loadToFreeDeck(int trackId);
++    void cancelArmFromUi();
++    bool isArmed() const {
++        return m_arm.active;
++    }
++    QString armedDeck() const {
++        return m_arm.deck;
++    }
++    QString armedLeader() const {
++        return m_arm.leader;
++    }
++    double armedAtSec() const {
++        return m_arm.atSec;
++    }
++    QString currentDeckGroup() const;
++    double deckPositionSec(const QString& group) const;
++    int deckTrackNumber(const QString& group) const;
++    bool isDeckPlaying(const QString& group) const;
++    /// "Title - Artist" of a library track (cached), for tooltips.
++    QString trackDescription(int trackId);
++    /// Seconds since the last datagram from the backend, or -1 if none yet.
++    double secondsSinceBackend() const;
++
++  signals:
++    void armChanged();
++
++  private slots:
++    void slotReadCommands();
++    void slotCurrentPlayingTrackChanged(TrackPointer pTrack);
++    void slotTrackChanged(const QString& group, TrackPointer pNewTrack, TrackPointer pOldTrack);
++    void slotSendStatus();
++    void slotSendPositions();
++    void slotArmTick();
++
++  private:
++    void send(const QJsonObject& message);
++    void handleCommand(const QJsonObject& command);
++    void handleLoad(const QJsonObject& command);
++    void handleSetRecommendations(const QJsonObject& command);
++    void handlePrepare(const QJsonObject& command);
++    void handleArm(const QJsonObject& command);
++    void cancelArm(const QString& reason);
++    QJsonValue armedJson() const;
++    double controlValue(const QString& group, const QString& item) const;
++    void setControl(const QString& group, const QString& item, double value) const;
++    QVariant deckTrackId(const QString& group) const;
++    void reply(const QString& type, const QJsonObject& command, const QString& message);
++
++    QJsonObject statusPayload(const QString& type) const;
++    QJsonObject trackToJson(const TrackPointer& pTrack) const;
++    QString pickDeckForLoading() const;
++    bool isDeckGroup(const QString& group) const;
++
++    PlayerManager* const m_pPlayerManager;
++    TrackCollectionManager* const m_pTrackCollectionManager;
++    QUdpSocket* m_pSocket;
++    QTimer* m_pStatusTimer;
++    quint16 m_eventPort;
++    quint16 m_commandPort;
++    int m_recommendationPlaylistId;
++    QList<TrackId> m_lastRecommendations;
++
++    QTimer* m_pPositionTimer;
++    QTimer* m_pArmTimer;
++    bool m_lastPositionsHadPlayback;
++    struct ArmState {
++        bool active = false;
++        QString deck;
++        QString leader;
++        double atSec = 0.0;
++        double windowSec = 0.25;
++        QVariant leaderTrackId;
++        QJsonValue requestId;
++    } m_arm;
++
++    kmeansdj::Model* m_pModel;
++    qint64 m_lastBackendMillis;
++    QHash<int, QString> m_descriptions;
++    QProcess* m_pBackend;
++    BackendState m_backendState;
++    QString m_backendLogPath;
++    static QPointer<KmeansDjBridge> s_pInstance;
++};
+diff --git a/src/kmeansdj/kmeansdjmodel.cpp b/src/kmeansdj/kmeansdjmodel.cpp
+new file mode 100644
+index 0000000..b649801
+--- /dev/null
++++ b/src/kmeansdj/kmeansdjmodel.cpp
+@@ -0,0 +1,362 @@
++#include "kmeansdj/kmeansdjmodel.h"
++
++#include <QJsonArray>
++#include <cmath>
++#include <QtMath>
++
++#include "moc_kmeansdjmodel.cpp"
++
++namespace kmeansdj {
++
++namespace {
++
++const char* const kPalette[] = {"#5B8FF9",
++        "#F6BD16",
++        "#5AD8A6",
++        "#E8684A",
++        "#9270CA",
++        "#FF9D4D",
++        "#6DC8EC",
++        "#FF99C3",
++        "#A0D911",
++        "#269A99",
++        "#C9A27E",
++        "#F0F0F0"};
++
++double num(const QJsonValue& value, double fallback = 0.0) {
++    return value.isDouble() ? value.toDouble() : fallback;
++}
++
++int integer(const QJsonValue& value, int fallback = -1) {
++    return value.isDouble() ? value.toInt() : fallback;
++}
++
++QList<Phrase> parsePhrases(const QJsonValue& value) {
++    QList<Phrase> out;
++    const QJsonArray rows = value.toArray();
++    for (const QJsonValue& row : rows) {
++        const QJsonArray a = row.toArray();
++        if (a.size() < 4) {
++            continue;
++        }
++        Phrase p;
++        p.startSec = num(a.at(0));
++        p.endSec = num(a.at(1));
++        p.label = a.at(2).toString();
++        p.energy = num(a.at(3), 0.5);
++        p.labelText = a.size() > 4 ? a.at(4).toString() : p.label;
++        out.append(p);
++    }
++    return out;
++}
++
++TreeTrack parseTreeTrack(const QJsonObject& o) {
++    TreeTrack t;
++    t.trackId = integer(o.value(QStringLiteral("id")));
++    t.title = o.value(QStringLiteral("title")).toString();
++    t.artist = o.value(QStringLiteral("artist")).toString();
++    t.key = o.value(QStringLiteral("key")).toString();
++    t.bpm = num(o.value(QStringLiteral("bpm")));
++    t.energy = num(o.value(QStringLiteral("energy")), -1);
++    t.deltaKey = integer(o.value(QStringLiteral("deltaKey")), 0);
++    t.deltaBpmPct = num(o.value(QStringLiteral("deltaBpmPct")));
++    t.deltaEnergy = num(o.value(QStringLiteral("deltaEnergy")));
++    return t;
++}
++
++TreeBranch parseBranch(const QJsonObject& o) {
++    TreeBranch b;
++    b.name = o.value(QStringLiteral("name")).toString();
++    b.subtitle = o.value(QStringLiteral("subtitle")).toString();
++    b.hex = QColor(o.value(QStringLiteral("hex")).toString());
++    const QJsonArray tracks = o.value(QStringLiteral("tracks")).toArray();
++    for (const QJsonValue& t : tracks) {
++        b.tracks.append(parseTreeTrack(t.toObject()));
++    }
++    return b;
++}
++
++} // namespace
++
++QColor paletteColor(int index) {
++    const int n = static_cast<int>(sizeof(kPalette) / sizeof(kPalette[0]));
++    return QColor(QString::fromLatin1(kPalette[((index % n) + n) % n]));
++}
++
++QColor phraseColor(const QString& label) {
++    if (label == QStringLiteral("intro")) {
++        return QColor(0x7f, 0x8f, 0xb3);
++    } else if (label == QStringLiteral("build")) {
++        return QColor(0xF6, 0xBD, 0x16);
++    } else if (label == QStringLiteral("drop")) {
++        return QColor(0xE8, 0x68, 0x4A);
++    } else if (label == QStringLiteral("breakdown")) {
++        return QColor(0x26, 0x9A, 0x99);
++    } else if (label == QStringLiteral("groove")) {
++        return QColor(0x5B, 0x8F, 0xF9);
++    } else if (label == QStringLiteral("outro")) {
++        return QColor(0x88, 0x87, 0x80);
++    }
++    return QColor(0x2a, 0x2f, 0x3b);
++}
++
++QColor withEnergy(const QColor& base, double energy) {
++    const double e = energy < 0 ? 0.5 : qBound(0.0, energy, 1.0);
++    float h, s, l, a;
++    base.getHslF(&h, &s, &l, &a);
++    // Lightness 0.18 (calm) .. 0.62 (energetic); saturation drops a little
++    // for calm tracks so dark points do not look muddy.
++    const float lightness = static_cast<float>(0.18 + 0.44 * e);
++    const float saturation = static_cast<float>(s * (0.55 + 0.45 * e));
++    return QColor::fromHslF(h < 0 ? 0 : h, saturation, lightness, a);
++}
++
++PositionInfo positionInfo(const Structure& structure, double positionSec) {
++    PositionInfo info;
++    if (structure.phrases.isEmpty() || structure.period <= 0) {
++        return info;
++    }
++    const double T = structure.period;
++    const long k = static_cast<long>(
++            std::floor((positionSec - structure.firstDownbeat) / T + 1e-6));
++    long bar = k >= 0 ? k / 4 : (k - 3) / 4;
++    long beat = k - bar * 4;
++    info.valid = true;
++    info.bar = static_cast<int>(bar) + 1;
++    info.beat = static_cast<int>(beat) + 1;
++    int next = -1;
++    for (int i = 0; i < structure.phrases.size(); ++i) {
++        if (structure.phrases.at(i).startSec > positionSec + 1e-3) {
++            next = i;
++            break;
++        }
++    }
++    info.phrase = next >= 0 ? next - 1 : static_cast<int>(structure.phrases.size()) - 1;
++    info.nextPhrase = next;
++    if (next >= 0) {
++        info.nextSec = structure.phrases.at(next).startSec;
++        const double dt = info.nextSec - positionSec;
++        info.beatsToNext = dt / T;
++        const int beats = static_cast<int>(std::lround(dt / T));
++        info.barsToNext = beats / 4;
++        info.beatsRemainder = beats % 4;
++    }
++    return info;
++}
++
++Model::Model(QObject* pParent)
++        : QObject(pParent) {
++}
++
++void Model::clear() {
++    m_map = MapData();
++    m_tree = TreeData();
++    m_assist = AssistData();
++    m_structures.clear();
++    emit mapChanged();
++    emit treeChanged();
++    emit assistChanged();
++    emit structuresChanged();
++}
++
++bool Model::handle(const QJsonObject& command) {
++    const QString cmd = command.value(QStringLiteral("cmd")).toString();
++    if (cmd == QStringLiteral("ui_map")) {
++        handleMap(command);
++    } else if (cmd == QStringLiteral("ui_tree")) {
++        handleTree(command);
++    } else if (cmd == QStringLiteral("ui_structure")) {
++        handleStructure(command);
++    } else if (cmd == QStringLiteral("ui_assist")) {
++        handleAssist(command);
++    } else if (cmd == QStringLiteral("ui_jobs")) {
++        handleJobs(command);
++    } else if (cmd == QStringLiteral("ui_message")) {
++        emit message(command.value(QStringLiteral("text")).toString());
++    } else {
++        return false;
++    }
++    return true;
++}
++
++void Model::handleMap(const QJsonObject& command) {
++    const int seq = integer(command.value(QStringLiteral("seq")), 0);
++    const int part = integer(command.value(QStringLiteral("part")), 0);
++    const int parts = qMax(1, integer(command.value(QStringLiteral("parts")), 1));
++    if (part == 0) {
++        // The first part carries everything but the points of later parts.
++        m_pendingMap = MapData();
++        m_pendingSeq = seq;
++        m_pendingParts = parts;
++        m_receivedParts = 0;
++        MapData& m = m_pendingMap;
++        const QJsonArray clusters = command.value(QStringLiteral("clusters")).toArray();
++        for (const QJsonValue& value : clusters) {
++            const QJsonObject o = value.toObject();
++            Cluster c;
++            c.color = integer(o.value(QStringLiteral("color")), 0);
++            c.hex = QColor(o.value(QStringLiteral("hex")).toString());
++            c.name = o.value(QStringLiteral("name")).toString();
++            c.subtitle = o.value(QStringLiteral("subtitle")).toString();
++            c.size = integer(o.value(QStringLiteral("size")), 0);
++            c.camelot = num(o.value(QStringLiteral("camelot")), 12.0);
++            c.t = num(o.value(QStringLiteral("t")));
++            m.clusters.append(c);
++        }
++        const QJsonArray ticks = command.value(QStringLiteral("ticks")).toArray();
++        for (const QJsonValue& value : ticks) {
++            const QJsonArray a = value.toArray();
++            if (a.size() >= 2) {
++                m.ticks.append(qMakePair(integer(a.at(0), 0), num(a.at(1))));
++            }
++        }
++        m.now = integer(command.value(QStringLiteral("now")));
++        m.target = integer(command.value(QStringLiteral("target")));
++        for (const QJsonValue& v : command.value(QStringLiteral("same")).toArray()) {
++            m.same.append(integer(v));
++        }
++        for (const QJsonValue& v : command.value(QStringLiteral("bridges")).toArray()) {
++            m.bridges.append(integer(v));
++        }
++        m.k = integer(command.value(QStringLiteral("k")), 0);
++        m.autoK = command.value(QStringLiteral("autoK")).toBool(false);
++        m.kMax = integer(command.value(QStringLiteral("kMax")), 12);
++        const QJsonArray range = command.value(QStringLiteral("autoRange")).toArray();
++        if (range.size() == 2) {
++            m.autoMin = integer(range.at(0), 2);
++            m.autoMax = integer(range.at(1), 10);
++        }
++    } else if (seq != m_pendingSeq) {
++        return; // a part of an older map whose first part was lost
++    }
++    const QJsonArray points = command.value(QStringLiteral("points")).toArray();
++    for (const QJsonValue& value : points) {
++        const QJsonArray a = value.toArray();
++        if (a.size() < 7) {
++            continue;
++        }
++        MapPoint p;
++        p.trackId = integer(a.at(0));
++        p.camelot = integer(a.at(1), 12);
++        p.major = integer(a.at(2), 0) == 1;
++        p.t = num(a.at(3));
++        p.energy = num(a.at(4), -1);
++        p.color = integer(a.at(5), 0);
++        p.bpm = num(a.at(6));
++        m_pendingMap.points.append(p);
++    }
++    ++m_receivedParts;
++    if (m_receivedParts >= m_pendingParts) {
++        m_map = m_pendingMap;
++        m_pendingSeq = -1;
++        emit mapChanged();
++    }
++}
++
++void Model::handleTree(const QJsonObject& command) {
++    TreeData tree;
++    const QJsonObject now = command.value(QStringLiteral("now")).toObject();
++    if (!now.isEmpty()) {
++        tree.valid = true;
++        tree.nowId = integer(now.value(QStringLiteral("id")));
++        tree.nowTitle = now.value(QStringLiteral("title")).toString();
++        tree.nowArtist = now.value(QStringLiteral("artist")).toString();
++        tree.nowKey = now.value(QStringLiteral("key")).toString();
++        tree.nowBpm = num(now.value(QStringLiteral("bpm")));
++        tree.nowCluster = now.value(QStringLiteral("cluster")).toString();
++        tree.nowHex = QColor(now.value(QStringLiteral("hex")).toString());
++        tree.same = parseBranch(command.value(QStringLiteral("same")).toObject());
++        for (const QJsonValue& b : command.value(QStringLiteral("bridges")).toArray()) {
++            tree.bridges.append(parseBranch(b.toObject()));
++        }
++    }
++    m_tree = tree;
++    emit treeChanged();
++}
++
++void Model::handleStructure(const QJsonObject& command) {
++    const QString deck = command.value(QStringLiteral("deck")).toString();
++    if (deck.isEmpty()) {
++        return;
++    }
++    const QJsonValue phrases = command.value(QStringLiteral("phrases"));
++    if (!phrases.isArray()) {
++        m_structures.remove(deck);
++    } else {
++        Structure s;
++        s.trackId = integer(command.value(QStringLiteral("trackId")));
++        s.firstDownbeat = num(command.value(QStringLiteral("firstDownbeat")));
++        s.period = num(command.value(QStringLiteral("period")), 0.5);
++        s.phrases = parsePhrases(phrases);
++        m_structures.insert(deck, s);
++    }
++    emit structuresChanged();
++}
++
++void Model::handleAssist(const QJsonObject& command) {
++    AssistData a;
++    a.leaderTrackId = integer(command.value(QStringLiteral("leaderTrackId")));
++    const QJsonObject target = command.value(QStringLiteral("target")).toObject();
++    if (!target.isEmpty()) {
++        a.targetId = integer(target.value(QStringLiteral("id")));
++        a.targetTitle = target.value(QStringLiteral("title")).toString();
++        a.targetDeck = target.value(QStringLiteral("deck")).toString();
++        a.targetDuration = num(target.value(QStringLiteral("duration")));
++        a.targetPhrases = parsePhrases(target.value(QStringLiteral("phrases")));
++    }
++    for (const QJsonValue& value : command.value(QStringLiteral("options")).toArray()) {
++        const QJsonObject o = value.toObject();
++        Option opt;
++        opt.boundarySec = num(o.value(QStringLiteral("boundarySec")));
++        opt.entrySec = num(o.value(QStringLiteral("entrySec")));
++        opt.score = num(o.value(QStringLiteral("score")));
++        opt.main = o.value(QStringLiteral("main")).toString();
++        opt.sub = o.value(QStringLiteral("sub")).toString();
++        a.options.append(opt);
++    }
++    a.hint = command.value(QStringLiteral("hint")).toString();
++    m_assist = a;
++    if (m_highlightedOption >= m_assist.options.size()) {
++        m_highlightedOption = -1;
++    }
++    emit assistChanged();
++}
++
++void Model::handleJobs(const QJsonObject& command) {
++    auto parse = [](const QJsonObject& o) {
++        JobState j;
++        j.running = o.value(QStringLiteral("running")).toBool(false);
++        j.ready = integer(o.value(QStringLiteral("ready")), 0);
++        j.total = integer(o.value(QStringLiteral("total")), 0);
++        j.done = integer(o.value(QStringLiteral("done")), 0);
++        j.todo = integer(o.value(QStringLiteral("todo")), 0);
++        j.failed = integer(o.value(QStringLiteral("failed")), 0);
++        j.current = o.value(QStringLiteral("current")).toString();
++        j.result = o.value(QStringLiteral("result")).toString();
++        return j;
++    };
++    m_jobs.valid = true;
++    m_jobs.librosa = command.value(QStringLiteral("librosa")).toBool(true);
++    m_jobs.demo = command.value(QStringLiteral("demo")).toBool(false);
++    m_jobs.energy = parse(command.value(QStringLiteral("energy")).toObject());
++    m_jobs.structure = parse(command.value(QStringLiteral("structure")).toObject());
++    emit jobsChanged();
++}
++
++const Structure* Model::structureFor(const QString& group, int trackId) const {
++    auto it = m_structures.constFind(group);
++    if (it == m_structures.constEnd() || it->trackId != trackId) {
++        return nullptr;
++    }
++    return &it.value();
++}
++
++void Model::setHighlightedOption(int index) {
++    if (index == m_highlightedOption) {
++        return;
++    }
++    m_highlightedOption = index;
++    emit highlightChanged();
++}
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/kmeansdjmodel.h b/src/kmeansdj/kmeansdjmodel.h
+new file mode 100644
+index 0000000..24b0fa5
+--- /dev/null
++++ b/src/kmeansdj/kmeansdjmodel.h
+@@ -0,0 +1,216 @@
++#pragma once
++
++#include <QColor>
++#include <QHash>
++#include <QJsonObject>
++#include <QList>
++#include <QObject>
++#include <QString>
++
++/// Data pushed by the k-means DJ backend for the widgets drawn inside Mixxx
++/// (2D cluster map, recommendation tree, transition assistant, phrase band on
++/// the waveform overview). Mixxx only draws it; all the math stays in the
++/// backend. Filled from the ui_* commands received by KmeansDjBridge.
++namespace kmeansdj {
++
++struct MapPoint {
++    int trackId = -1;
++    int camelot = 12;    // 1..12
++    bool major = false;  // B keys
++    double t = 0.0;      // normalized (log) BPM, 0 = center, 1 = rim
++    double energy = -1;  // 0..1, -1 = unknown
++    int color = 0;       // palette index of the cluster
++    double bpm = 0.0;
++};
++
++struct Cluster {
++    int color = 0;
++    QColor hex;
++    QString name;
++    QString subtitle;
++    int size = 0;
++    double camelot = 12.0;  // circular mean of the key, 0..12
++    double t = 0.0;
++};
++
++struct MapData {
++    QList<MapPoint> points;
++    QList<Cluster> clusters;
++    QList<QPair<int, double>> ticks;  // BPM, normalized radius
++    int now = -1;
++    int target = -1;
++    QList<int> same;
++    QList<int> bridges;
++    int k = 0;
++    bool autoK = false;
++    int kMax = 12;
++    int autoMin = 2;
++    int autoMax = 10;
++};
++
++struct TreeTrack {
++    int trackId = -1;
++    QString title;
++    QString artist;
++    QString key;
++    double bpm = 0.0;
++    double energy = -1;
++    int deltaKey = 0;
++    double deltaBpmPct = 0.0;
++    double deltaEnergy = 0.0;
++};
++
++struct TreeBranch {
++    QString name;
++    QString subtitle;
++    QColor hex;
++    QList<TreeTrack> tracks;
++};
++
++struct TreeData {
++    bool valid = false;
++    int nowId = -1;
++    QString nowTitle;
++    QString nowArtist;
++    QString nowKey;
++    double nowBpm = 0.0;
++    QString nowCluster;
++    QColor nowHex;
++    TreeBranch same;
++    QList<TreeBranch> bridges;
++};
++
++struct Phrase {
++    double startSec = 0.0;
++    double endSec = 0.0;
++    QString label;    // intro, build, drop, breakdown, groove, outro, silence
++    double energy = 0.5;
++    QString labelText;  // localized label from the backend
++};
++
++struct Structure {
++    int trackId = -1;
++    double firstDownbeat = 0.0;
++    double period = 0.5;
++    QList<Phrase> phrases;
++};
++
++struct Option {
++    double boundarySec = 0.0;
++    double entrySec = 0.0;
++    double score = 0.0;
++    QString main;
++    QString sub;
++};
++
++struct AssistData {
++    int leaderTrackId = -1;
++    int targetId = -1;
++    QString targetTitle;
++    QString targetDeck;
++    double targetDuration = 0.0;
++    QList<Phrase> targetPhrases;
++    QList<Option> options;
++    QString hint;
++};
++
++/// Progress of a whole-library analysis (energy or phrases).
++struct JobState {
++    bool running = false;
++    int ready = 0;   // tracks that already have the data
++    int total = 0;   // tracks with an audio file
++    int done = 0;    // progress of the running batch
++    int todo = 0;
++    int failed = 0;
++    QString current;  // title being analyzed
++    QString result;   // summary of the last run
++};
++
++struct JobsData {
++    bool valid = false;
++    bool librosa = true;
++    bool demo = false;
++    JobState energy;
++    JobState structure;
++};
++
++/// Countdown inside the playing track, computed from its phrase structure.
++struct PositionInfo {
++    bool valid = false;
++    int bar = 0;   // 1-based
++    int beat = 0;  // 1..4
++    int phrase = -1;
++    int nextPhrase = -1;
++    double nextSec = 0.0;
++    int barsToNext = 0;
++    int beatsRemainder = 0;
++    double beatsToNext = 0.0;
++};
++
++QColor paletteColor(int index);
++QColor phraseColor(const QString& label);
++/// Brightness for an energy value (0..1): dark for calm tracks, full for
++/// energetic ones. Unknown energy is drawn at medium brightness.
++QColor withEnergy(const QColor& base, double energy);
++PositionInfo positionInfo(const Structure& structure, double positionSec);
++
++class Model : public QObject {
++    Q_OBJECT
++  public:
++    explicit Model(QObject* pParent = nullptr);
++
++    /// Returns true if the command was a ui_* command.
++    bool handle(const QJsonObject& command);
++    void clear();
++
++    const MapData& map() const {
++        return m_map;
++    }
++    const TreeData& tree() const {
++        return m_tree;
++    }
++    const AssistData& assist() const {
++        return m_assist;
++    }
++    const JobsData& jobs() const {
++        return m_jobs;
++    }
++    /// Phrase structure of the track loaded in a deck, or nullptr.
++    const Structure* structureFor(const QString& group, int trackId) const;
++
++    /// Option highlighted in the panel (hover), -1 for none. Drawn on the
++    /// waveform overviews too.
++    int highlightedOption() const {
++        return m_highlightedOption;
++    }
++    void setHighlightedOption(int index);
++
++  signals:
++    void mapChanged();
++    void treeChanged();
++    void assistChanged();
++    void structuresChanged();
++    void highlightChanged();
++    void jobsChanged();
++    void message(const QString& text);
++
++  private:
++    void handleMap(const QJsonObject& command);
++    void handleTree(const QJsonObject& command);
++    void handleStructure(const QJsonObject& command);
++    void handleAssist(const QJsonObject& command);
++    void handleJobs(const QJsonObject& command);
++
++    MapData m_map;
++    MapData m_pendingMap;
++    int m_pendingSeq = -1;
++    int m_pendingParts = 0;
++    int m_receivedParts = 0;
++    TreeData m_tree;
++    AssistData m_assist;
++    JobsData m_jobs;
++    QHash<QString, Structure> m_structures;
++    int m_highlightedOption = -1;
++};
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/kmeansdjoverlay.cpp b/src/kmeansdj/kmeansdjoverlay.cpp
+new file mode 100644
+index 0000000..e6e7489
+--- /dev/null
++++ b/src/kmeansdj/kmeansdjoverlay.cpp
+@@ -0,0 +1,143 @@
++#include "kmeansdj/kmeansdjoverlay.h"
++
++#include <QPainter>
++#include <QPainterPath>
++#include <QWidget>
++
++#include "kmeansdj/kmeansdjbridge.h"
++#include "kmeansdj/kmeansdjmodel.h"
++
++namespace kmeansdj {
++
++namespace {
++
++// Maps a span along the track ([from, to] in 0..1) to a rectangle across
++// `thickness` pixels at the bottom (horizontal) or right (vertical) edge.
++QRectF bandRect(const QRect& rect, Qt::Orientation orientation,
++        double from, double to, double thickness) {
++    if (orientation == Qt::Horizontal) {
++        const double x0 = rect.left() + from * rect.width();
++        const double x1 = rect.left() + to * rect.width();
++        return QRectF(x0, rect.bottom() + 1 - thickness, x1 - x0, thickness);
++    }
++    const double y0 = rect.top() + from * rect.height();
++    const double y1 = rect.top() + to * rect.height();
++    return QRectF(rect.right() + 1 - thickness, y0, thickness, y1 - y0);
++}
++
++QLineF crossLine(const QRect& rect, Qt::Orientation orientation, double at) {
++    if (orientation == Qt::Horizontal) {
++        const double x = rect.left() + at * rect.width();
++        return QLineF(x, rect.top(), x, rect.bottom() + 1);
++    }
++    const double y = rect.top() + at * rect.height();
++    return QLineF(rect.left(), y, rect.right() + 1, y);
++}
++
++// Small triangle pointing into the waveform from the top (horizontal) or
++// left (vertical) edge.
++void drawMarker(QPainter* pPainter, const QRect& rect, Qt::Orientation orientation,
++        double at, double size, const QColor& color) {
++    QPainterPath path;
++    if (orientation == Qt::Horizontal) {
++        const double x = rect.left() + at * rect.width();
++        path.moveTo(x - size, rect.top());
++        path.lineTo(x + size, rect.top());
++        path.lineTo(x, rect.top() + size * 1.4);
++    } else {
++        const double y = rect.top() + at * rect.height();
++        path.moveTo(rect.left(), y - size);
++        path.lineTo(rect.left(), y + size);
++        path.lineTo(rect.left() + size * 1.4, y);
++    }
++    path.closeSubpath();
++    pPainter->fillPath(path, color);
++    pPainter->setPen(QPen(QColor(0, 0, 0, 160), 1));
++    pPainter->drawPath(path);
++}
++
++} // namespace
++
++void connectOverview(QWidget* pWidget) {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    auto repaint = [pWidget]() { pWidget->update(); };
++    Model* pModel = pBridge->model();
++    QObject::connect(pModel, &Model::structuresChanged, pWidget, repaint);
++    QObject::connect(pModel, &Model::assistChanged, pWidget, repaint);
++    QObject::connect(pModel, &Model::highlightChanged, pWidget, repaint);
++    QObject::connect(pBridge, &KmeansDjBridge::armChanged, pWidget, repaint);
++}
++
++void paintOverview(QPainter* pPainter,
++        const QString& group,
++        int trackId,
++        double durationSec,
++        const QRect& rect,
++        Qt::Orientation orientation) {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge || trackId < 0 || durationSec <= 0 || rect.isEmpty()) {
++        return;
++    }
++    const Model* pModel = pBridge->model();
++    const Structure* pStructure = pModel->structureFor(group, trackId);
++    if (!pStructure) {
++        return;
++    }
++    pPainter->save();
++    pPainter->setRenderHint(QPainter::Antialiasing, true);
++
++    const int across = orientation == Qt::Horizontal ? rect.height() : rect.width();
++    const double thickness = qMax(4.0, across * 0.14);
++
++    // Phrase band and faint phrase boundaries across the whole waveform.
++    for (const Phrase& phrase : pStructure->phrases) {
++        const double from = qBound(0.0, phrase.startSec / durationSec, 1.0);
++        const double to = qBound(0.0, phrase.endSec / durationSec, 1.0);
++        if (to <= from) {
++            continue;
++        }
++        QColor color = phraseColor(phrase.label);
++        color.setAlphaF(static_cast<float>(0.45 + 0.55 * qBound(0.0, phrase.energy, 1.0)));
++        pPainter->fillRect(bandRect(rect, orientation, from, to, thickness), color);
++        pPainter->setPen(QPen(QColor(255, 255, 255, 45), 1));
++        pPainter->drawLine(crossLine(rect, orientation, from));
++    }
++
++    const AssistData& assist = pModel->assist();
++    const int highlighted = pModel->highlightedOption();
++    const double markerSize = qMax(3.0, across * 0.09);
++    const bool isLeader = trackId == assist.leaderTrackId &&
++            group == pBridge->currentDeckGroup();
++    const bool isTarget = trackId == assist.targetId && !isLeader;
++
++    // Exit points on the playing deck, entry points on the target deck.
++    if (isLeader || isTarget) {
++        for (int i = assist.options.size() - 1; i >= 0; --i) {
++            const Option& option = assist.options.at(i);
++            const double sec = isLeader ? option.boundarySec : option.entrySec;
++            const double at = qBound(0.0, sec / durationSec, 1.0);
++            const bool hot = i == highlighted;
++            if (hot) {
++                pPainter->setPen(QPen(QColor(255, 214, 10, 220), 2));
++                pPainter->drawLine(crossLine(rect, orientation, at));
++            }
++            drawMarker(pPainter, rect, orientation, at,
++                    hot ? markerSize * 1.5 : markerSize,
++                    hot ? QColor(255, 214, 10) : QColor(255, 255, 255, 190));
++        }
++    }
++
++    // The armed launch: where the playing deck will hand over.
++    if (pBridge->isArmed() && group == pBridge->armedLeader()) {
++        const double at = qBound(0.0, pBridge->armedAtSec() / durationSec, 1.0);
++        pPainter->setPen(QPen(QColor(0, 229, 255, 230), 2, Qt::DashLine));
++        pPainter->drawLine(crossLine(rect, orientation, at));
++        drawMarker(pPainter, rect, orientation, at, markerSize * 1.5, QColor(0, 229, 255));
++    }
++    pPainter->restore();
++}
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/kmeansdjoverlay.h b/src/kmeansdj/kmeansdjoverlay.h
+new file mode 100644
+index 0000000..abb29bd
+--- /dev/null
++++ b/src/kmeansdj/kmeansdjoverlay.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <QRect>
++#include <QString>
++#include <Qt>
++
++class QPainter;
++class QWidget;
++
++namespace kmeansdj {
++
++/// Repaints `pWidget` whenever phrase structures, transition options or the
++/// armed launch change. No-op when the k-means DJ bridge is disabled.
++void connectOverview(QWidget* pWidget);
++
++/// Draws the phrase band (intro/build/drop/...) of the track loaded in
++/// `group` along the bottom of a waveform overview, plus the suggested exit
++/// points (on the playing deck) or entry points (on the deck holding the
++/// transition target).
++void paintOverview(QPainter* pPainter,
++        const QString& group,
++        int trackId,
++        double durationSec,
++        const QRect& rect,
++        Qt::Orientation orientation);
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/wkmeansmap.cpp b/src/kmeansdj/wkmeansmap.cpp
+new file mode 100644
+index 0000000..81af74a
+--- /dev/null
++++ b/src/kmeansdj/wkmeansmap.cpp
+@@ -0,0 +1,329 @@
++#include "kmeansdj/wkmeansmap.h"
++
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPainterPath>
++#include <QToolTip>
++#include <QtMath>
++
++#include "kmeansdj/kmeansdjbridge.h"
++#include "kmeansdj/kmeansdjmodel.h"
++#include "moc_wkmeansmap.cpp"
++
++namespace kmeansdj {
++
++namespace {
++
++constexpr double kTwoPi = 2.0 * M_PI;
++constexpr double kSpoke = kTwoPi / 12.0;
++
++// Deterministic spread around the key spoke so tracks with the same key and
++// a similar tempo do not hide each other. Minor keys sit a little
++// counter-clockwise of the spoke, major keys a little clockwise.
++double jitterFor(int trackId, bool major) {
++    quint32 h = static_cast<quint32>(trackId) * 2654435761u;
++    h ^= h >> 15;
++    const double u = (h % 1000) / 1000.0;  // 0..1
++    const double side = major ? 1.0 : -1.0;
++    return side * (0.05 + 0.13 * u) * kSpoke * 2.0;
++}
++
++void drawOutlinedText(QPainter* pPainter, const QPointF& center, const QString& text,
++        const QColor& color) {
++    const QFontMetricsF metrics(pPainter->font());
++    const double w = metrics.horizontalAdvance(text);
++    const QPointF origin(center.x() - w / 2, center.y() + metrics.ascent() / 2 - 1);
++    QPainterPath path;
++    path.addText(origin, pPainter->font(), text);
++    pPainter->setPen(QPen(QColor(10, 12, 16, 230), 3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++    pPainter->setBrush(Qt::NoBrush);
++    pPainter->drawPath(path);
++    pPainter->fillPath(path, color);
++}
++
++} // namespace
++
++WKmeansMap::WKmeansMap(QWidget* pParent)
++        : QWidget(pParent),
++          m_hover(-1) {
++    setMouseTracking(true);
++    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
++    if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++        auto repaint = [this]() { update(); };
++        connect(pBridge->model(), &Model::mapChanged, this, repaint);
++        connect(pBridge->model(), &Model::assistChanged, this, repaint);
++    }
++}
++
++QSize WKmeansMap::sizeHint() const {
++    return QSize(240, 240);
++}
++
++QSize WKmeansMap::minimumSizeHint() const {
++    return QSize(140, 140);
++}
++
++WKmeansMap::Geometry WKmeansMap::geometry() const {
++    Geometry g;
++    const double side = qMin(width(), height());
++    g.center = QPointF(width() / 2.0, height() / 2.0);
++    g.radius = side / 2.0 - 14.0;  // room for the key numbers
++    g.inner = g.radius * 0.12;     // the slowest tracks do not collapse to a point
++    return g;
++}
++
++QPointF WKmeansMap::place(double camelot, double t, double jitter) const {
++    const Geometry g = geometry();
++    // Camelot 12 points up, numbers increase clockwise.
++    const double angle = std::fmod(camelot, 12.0) / 12.0 * kTwoPi + jitter;
++    const double r = g.inner + qBound(0.0, t, 1.0) * (g.radius - g.inner);
++    return QPointF(g.center.x() + r * std::sin(angle), g.center.y() - r * std::cos(angle));
++}
++
++QPointF WKmeansMap::pointPosition(int index) const {
++    const KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    const MapPoint& p = pBridge->model()->map().points.at(index);
++    return place(p.camelot, p.t, jitterFor(p.trackId, p.major));
++}
++
++int WKmeansMap::pointAt(const QPointF& pos) const {
++    const KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return -1;
++    }
++    const auto& points = pBridge->model()->map().points;
++    int best = -1;
++    double bestDist = 8.0 * 8.0;
++    for (int i = 0; i < points.size(); ++i) {
++        const QPointF d = pointPosition(i) - pos;
++        const double dist = d.x() * d.x() + d.y() * d.y();
++        if (dist < bestDist) {
++            bestDist = dist;
++            best = i;
++        }
++    }
++    return best;
++}
++
++void WKmeansMap::paintEvent(QPaintEvent* pEvent) {
++    Q_UNUSED(pEvent);
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing, true);
++    painter.fillRect(rect(), QColor(0x14, 0x16, 0x1c));
++
++    const KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    const MapData& map = pBridge->model()->map();
++    const Geometry g = geometry();
++    QFont font = painter.font();
++    font.setPixelSize(10);
++    painter.setFont(font);
++
++    // Grid: BPM rings and key spokes.
++    painter.setBrush(Qt::NoBrush);
++    for (const auto& tick : map.ticks) {
++        const double r = g.inner + tick.second * (g.radius - g.inner);
++        const bool major = tick.first % 20 == 0;
++        painter.setPen(QPen(QColor(255, 255, 255, major ? 34 : 16), 1));
++        painter.drawEllipse(g.center, r, r);
++        if (tick.first % 40 == 0) {
++            const double a = kSpoke * 0.5;
++            painter.setPen(QColor(120, 126, 140));
++            painter.drawText(QPointF(g.center.x() + r * std::sin(a) + 2,
++                                     g.center.y() - r * std::cos(a) + 4),
++                    QString::number(tick.first));
++        }
++    }
++    painter.setPen(QPen(QColor(255, 255, 255, 40), 1));
++    painter.drawEllipse(g.center, g.radius, g.radius);
++    for (int n = 1; n <= 12; ++n) {
++        painter.setPen(QPen(QColor(255, 255, 255, 22), 1));
++        painter.drawLine(place(n, 0.0, 0.0), place(n, 1.0, 0.0));
++        const double angle = (n % 12) / 12.0 * kTwoPi;
++        const QPointF label(g.center.x() + (g.radius + 8) * std::sin(angle),
++                g.center.y() - (g.radius + 8) * std::cos(angle));
++        painter.setPen(QColor(150, 156, 170));
++        const QString text = QString::number(n);
++        const QFontMetricsF metrics(font);
++        painter.drawText(QPointF(label.x() - metrics.horizontalAdvance(text) / 2,
++                                 label.y() + metrics.ascent() / 2 - 1),
++                text);
++    }
++
++    if (map.points.isEmpty()) {
++        painter.setPen(QColor(140, 146, 160));
++        painter.drawText(rect(),
++                Qt::AlignCenter | Qt::TextWordWrap,
++                QStringLiteral("\u7B49\u5F85\u5F8C\u7AEF\u7684\u5206\u7FA4\u8CC7\u6599\u2026"));
++        return;
++    }
++
++    // Line from the playing track to the transition target.
++    int nowIndex = -1;
++    int targetIndex = -1;
++    for (int i = 0; i < map.points.size(); ++i) {
++        if (map.points.at(i).trackId == map.now) {
++            nowIndex = i;
++        }
++        if (map.points.at(i).trackId == map.target) {
++            targetIndex = i;
++        }
++    }
++    if (nowIndex >= 0 && targetIndex >= 0) {
++        painter.setPen(QPen(QColor(255, 214, 10, 170), 1.5, Qt::DashLine));
++        painter.drawLine(pointPosition(nowIndex), pointPosition(targetIndex));
++    }
++
++    // Tracks. Dimmed slightly when something is hovered.
++    const double dot = qMax(2.2, g.radius / 70.0);
++    for (int i = 0; i < map.points.size(); ++i) {
++        const MapPoint& p = map.points.at(i);
++        const QPointF pos = pointPosition(i);
++        QColor color = withEnergy(paletteColor(p.color), p.energy);
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(color);
++        if (p.major) {
++            QPainterPath diamond;
++            diamond.moveTo(pos.x(), pos.y() - dot * 1.25);
++            diamond.lineTo(pos.x() + dot * 1.25, pos.y());
++            diamond.lineTo(pos.x(), pos.y() + dot * 1.25);
++            diamond.lineTo(pos.x() - dot * 1.25, pos.y());
++            diamond.closeSubpath();
++            painter.drawPath(diamond);
++        } else {
++            painter.drawEllipse(pos, dot, dot);
++        }
++        if (p.energy < 0) {
++            painter.setBrush(Qt::NoBrush);
++            painter.setPen(QPen(QColor(255, 255, 255, 90), 1, Qt::DotLine));
++            painter.drawEllipse(pos, dot + 1.5, dot + 1.5);
++        }
++    }
++
++    // Recommendations: rings in the colors of their clusters.
++    painter.setBrush(Qt::NoBrush);
++    for (int i = 0; i < map.points.size(); ++i) {
++        const MapPoint& p = map.points.at(i);
++        const bool same = map.same.contains(p.trackId);
++        const bool bridge = map.bridges.contains(p.trackId);
++        if (!same && !bridge) {
++            continue;
++        }
++        painter.setPen(QPen(paletteColor(p.color).lighter(130), 1.2,
++                same ? Qt::SolidLine : Qt::DashLine));
++        painter.drawEllipse(pointPosition(i), dot + 3.0, dot + 3.0);
++    }
++    if (targetIndex >= 0) {
++        painter.setPen(QPen(QColor(255, 214, 10), 2));
++        painter.drawEllipse(pointPosition(targetIndex), dot + 5.0, dot + 5.0);
++    }
++    if (nowIndex >= 0) {
++        painter.setPen(QPen(Qt::white, 2.2));
++        painter.drawEllipse(pointPosition(nowIndex), dot + 5.5, dot + 5.5);
++        painter.setPen(QPen(QColor(255, 255, 255, 120), 1));
++        painter.drawEllipse(pointPosition(nowIndex), dot + 9.0, dot + 9.0);
++    }
++    if (m_hover >= 0 && m_hover < map.points.size()) {
++        painter.setPen(QPen(QColor(255, 255, 255, 200), 1));
++        painter.drawEllipse(pointPosition(m_hover), dot + 3.5, dot + 3.5);
++    }
++
++    // Cluster names at their centroids.
++    QFont nameFont = font;
++    nameFont.setPixelSize(10);
++    nameFont.setBold(true);
++    painter.setFont(nameFont);
++    // Keep the names inside the widget and off each other: try the centroid
++    // first, then step up and down by one line until a free spot is found.
++    const QFontMetricsF nameMetrics(nameFont);
++    QList<QRectF> taken;
++    for (const Cluster& c : map.clusters) {
++        const QPointF anchor = place(c.camelot, c.t, 0.0);
++        const double w = nameMetrics.horizontalAdvance(c.name);
++        const double h = nameMetrics.height();
++        QPointF best = anchor;
++        for (int attempt = 0; attempt < 9; ++attempt) {
++            const int step = (attempt + 1) / 2 * (attempt % 2 ? -1 : 1);
++            QPointF candidate(anchor.x(), anchor.y() + step * h);
++            candidate.setX(qBound(w / 2 + 2, candidate.x(), width() - w / 2 - 2));
++            candidate.setY(qBound(h / 2 + 2, candidate.y(), height() - h / 2 - 2));
++            const QRectF box(candidate.x() - w / 2 - 2, candidate.y() - h / 2, w + 4, h);
++            bool free = true;
++            for (const QRectF& other : taken) {
++                if (other.intersects(box)) {
++                    free = false;
++                    break;
++                }
++            }
++            best = candidate;
++            if (free) {
++                break;
++            }
++        }
++        taken.append(QRectF(best.x() - w / 2 - 2, best.y() - h / 2, w + 4, h));
++        drawOutlinedText(&painter, best, c.name, c.hex.lighter(115));
++    }
++
++}
++
++void WKmeansMap::mouseMoveEvent(QMouseEvent* pEvent) {
++    const int hover = pointAt(pEvent->position());
++    if (hover != m_hover) {
++        m_hover = hover;
++        update();
++    }
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (hover < 0 || !pBridge) {
++        QToolTip::hideText();
++        setCursor(Qt::ArrowCursor);
++        return;
++    }
++    setCursor(Qt::PointingHandCursor);
++    const MapPoint& p = pBridge->model()->map().points.at(hover);
++    QString cluster;
++    for (const Cluster& c : pBridge->model()->map().clusters) {
++        if (c.color == p.color) {
++            cluster = c.name;
++        }
++    }
++    const QString energy = p.energy < 0
++            ? QStringLiteral("\u672A\u8A08\u7B97")
++            : QString::number(p.energy, 'f', 2);
++    const QString text = QStringLiteral("%1\n%2%3 \u00B7 %4 BPM \u00B7 \u80FD\u91CF %5\n\u7FA4\uFF1A%6\n\u9EDE\u4E00\u4E0B\uFF1A\u8A2D\u70BA\u8981\u63A5\u7684\u6B4C\u3000\u9EDE\u5169\u4E0B\uFF1A\u8F09\u5165")
++                                 .arg(pBridge->trackDescription(p.trackId),
++                                         QString::number(p.camelot),
++                                         p.major ? QStringLiteral("B") : QStringLiteral("A"),
++                                         QString::number(p.bpm, 'f', 1),
++                                         energy,
++                                         cluster);
++    QToolTip::showText(pEvent->globalPosition().toPoint(), text, this);
++}
++
++void WKmeansMap::mousePressEvent(QMouseEvent* pEvent) {
++    if (pEvent->button() != Qt::LeftButton) {
++        return;
++    }
++    const int index = pointAt(pEvent->position());
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (index >= 0 && pBridge) {
++        emit trackClicked(pBridge->model()->map().points.at(index).trackId);
++    }
++}
++
++void WKmeansMap::mouseDoubleClickEvent(QMouseEvent* pEvent) {
++    const int index = pointAt(pEvent->position());
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (index >= 0 && pBridge) {
++        emit trackDoubleClicked(pBridge->model()->map().points.at(index).trackId);
++    }
++}
++
++void WKmeansMap::leaveEvent(QEvent* pEvent) {
++    Q_UNUSED(pEvent);
++    m_hover = -1;
++    update();
++}
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/wkmeansmap.h b/src/kmeansdj/wkmeansmap.h
+new file mode 100644
+index 0000000..a308905
+--- /dev/null
++++ b/src/kmeansdj/wkmeansmap.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include <QPointF>
++#include <QWidget>
++
++namespace kmeansdj {
++
++/// 2D view of the k-means clusters, drawn like the 3D cylinder seen from
++/// above: the angle is the Camelot key (12 at the top, clockwise), the
++/// radius is the BPM (log scale), the hue is the cluster and the brightness
++/// is the energy. Minor keys are dots, major keys are diamonds.
++///
++/// Click a track to make it the transition target, double-click to load it
++/// into a deck that is not playing.
++class WKmeansMap : public QWidget {
++    Q_OBJECT
++  public:
++    explicit WKmeansMap(QWidget* pParent = nullptr);
++
++    QSize sizeHint() const override;
++    QSize minimumSizeHint() const override;
++    bool hasHeightForWidth() const override {
++        return true;
++    }
++    int heightForWidth(int width) const override {
++        return width;
++    }
++
++  signals:
++    void trackClicked(int trackId);
++    void trackDoubleClicked(int trackId);
++
++  protected:
++    void paintEvent(QPaintEvent* pEvent) override;
++    void mouseMoveEvent(QMouseEvent* pEvent) override;
++    void mousePressEvent(QMouseEvent* pEvent) override;
++    void mouseDoubleClickEvent(QMouseEvent* pEvent) override;
++    void leaveEvent(QEvent* pEvent) override;
++
++  private:
++    struct Geometry {
++        QPointF center;
++        double radius = 1.0;
++        double inner = 0.1;
++    };
++    Geometry geometry() const;
++    QPointF place(double camelot, double t, double jitter) const;
++    QPointF pointPosition(int index) const;
++    int pointAt(const QPointF& pos) const;
++
++    int m_hover;
++};
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/wkmeanspanel.cpp b/src/kmeansdj/wkmeanspanel.cpp
+new file mode 100644
+index 0000000..75c2f19
+--- /dev/null
++++ b/src/kmeansdj/wkmeanspanel.cpp
+@@ -0,0 +1,790 @@
++#include "kmeansdj/wkmeanspanel.h"
++
++#include <QCheckBox>
++#include <QDesktopServices>
++#include <QUrl>
++#include <QHBoxLayout>
++#include <QHeaderView>
++#include <QJsonObject>
++#include <QLabel>
++#include <QListWidget>
++#include <QPainter>
++#include <QPushButton>
++#include <QSpinBox>
++#include <QTimer>
++#include <QToolButton>
++#include <QTreeWidget>
++#include <QVBoxLayout>
++#include <cmath>
++#include <functional>
++
++#include "kmeansdj/kmeansdjbridge.h"
++#include "kmeansdj/kmeansdjmodel.h"
++#include "kmeansdj/wkmeansmap.h"
++#include "moc_wkmeanspanel.cpp"
++
++namespace kmeansdj {
++
++namespace {
++
++constexpr int kTrackIdRole = Qt::UserRole;
++constexpr int kBranchRole = Qt::UserRole + 1;
++
++const QString kStyle = QStringLiteral(
++        "#KmeansDjPanel { background: #15171d; }"
++        "#KmeansDjPanel QLabel { color: #c9ced8; background: transparent; }"
++        "#KmeansDjPanel QLabel#KmeansTitle { color: #ffffff; font-weight: bold; }"
++        "#KmeansDjPanel QLabel#KmeansMuted { color: #8a90a0; }"
++        "#KmeansDjPanel QLabel#KmeansCountdown { color: #ffffff; font-weight: bold; }"
++        "#KmeansDjPanel QLabel#KmeansHint { color: #F6BD16; }"
++        "#KmeansDjPanel QLabel#KmeansMessage { color: #ff7a6b; }"
++        "#KmeansDjPanel QLabel#KmeansOffline { color: #ff7a6b; background: #2a1a1a;"
++        "  border: 1px solid #5a2a2a; border-radius: 3px; padding: 2px 6px; }"
++        "#KmeansDjPanel QTreeWidget, #KmeansDjPanel QListWidget {"
++        "  background: #101216; color: #d6dae2; border: 1px solid #2a2f3b;"
++        "  alternate-background-color: #13151a; outline: 0; }"
++        "#KmeansDjPanel QTreeWidget::item { padding: 1px 0; }"
++        "#KmeansDjPanel QTreeWidget::item:selected { background: #2b3a55; color: #ffffff; }"
++        "#KmeansDjPanel QListWidget::item { border-bottom: 1px solid #1f232c; }"
++        "#KmeansDjPanel QListWidget::item:selected { background: transparent; }"
++        "#KmeansDjPanel QHeaderView::section { background: #1b1e25; color: #8a90a0;"
++        "  border: none; padding: 2px 4px; }"
++        "#KmeansDjPanel QPushButton, #KmeansDjPanel QToolButton {"
++        "  background: #2a2f3b; color: #e6e9ef; border: 1px solid #3a4152;"
++        "  border-radius: 3px; padding: 1px 8px; }"
++        "#KmeansDjPanel QPushButton:hover, #KmeansDjPanel QToolButton:hover {"
++        "  background: #3a4a6a; border-color: #5B8FF9; }"
++        "#KmeansDjPanel QPushButton:disabled { color: #00e5ff; background: #10303a;"
++        "  border-color: #00b8d4; }"
++        "#KmeansDjPanel QPushButton#KmeansCancel { background: #4a2a2a; border-color: #7a3a3a; }"
++        "#KmeansDjPanel QSpinBox { background: #101216; color: #e6e9ef;"
++        "  border: 1px solid #3a4152; border-radius: 3px; padding: 0 2px; }"
++        "#KmeansDjPanel QCheckBox { color: #c9ced8; }"
++        "#KmeansDjPanel QWidget#KmeansArmed { background: #10303a;"
++        "  border: 1px solid #00b8d4; border-radius: 3px; }"
++        "#KmeansDjPanel QWidget#KmeansArmedRow { background: #10303a; }");
++
++QIcon dotIcon(const QColor& color) {
++    QPixmap pixmap(10, 10);
++    pixmap.fill(Qt::transparent);
++    QPainter painter(&pixmap);
++    painter.setRenderHint(QPainter::Antialiasing, true);
++    painter.setPen(Qt::NoPen);
++    painter.setBrush(color);
++    painter.drawEllipse(QRectF(1, 1, 8, 8));
++    return QIcon(pixmap);
++}
++
++QString deckName(const QString& group) {
++    // "[Channel2]" -> "Deck 2"
++    QString n = group;
++    n.remove(QStringLiteral("[Channel")).remove(QChar(']'));
++    return QStringLiteral("Deck ") + n;
++}
++
++QString loadErrorText(const QString& code) {
++    if (code == QStringLiteral("no free deck")) {
++        return QStringLiteral("\u6C92\u6709\u7A7A\u7684 deck\uFF1A\u5169\u908A\u90FD\u5728\u64AD\u653E");
++    } else if (code == QStringLiteral("track not found")) {
++        return QStringLiteral("Mixxx \u66F2\u5EAB\u88E1\u627E\u4E0D\u5230\u9019\u9996\u6B4C");
++    }
++    return code;
++}
++
++QLabel* makeLabel(const QString& text, const QString& objectName, QWidget* pParent) {
++    auto* pLabel = new QLabel(text, pParent);
++    if (!objectName.isEmpty()) {
++        pLabel->setObjectName(objectName);
++    }
++    return pLabel;
++}
++
++} // namespace
++
++/// The target track's phrases with the suggested entry points.
++class PhraseStrip : public QWidget {
++  public:
++    explicit PhraseStrip(QWidget* pParent)
++            : QWidget(pParent) {
++        setMinimumHeight(18);
++        setMaximumHeight(22);
++        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
++    }
++
++  protected:
++    void paintEvent(QPaintEvent*) override {
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing, true);
++        painter.fillRect(rect(), QColor(0x10, 0x12, 0x16));
++        KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++        if (!pBridge) {
++            return;
++        }
++        const AssistData& a = pBridge->model()->assist();
++        double duration = a.targetDuration;
++        if (duration <= 0 && !a.targetPhrases.isEmpty()) {
++            duration = a.targetPhrases.last().endSec;
++        }
++        if (duration <= 0 || a.targetPhrases.isEmpty()) {
++            painter.setPen(QColor(120, 126, 140));
++            QFont font = painter.font();
++            font.setPixelSize(10);
++            painter.setFont(font);
++            painter.drawText(rect().adjusted(6, 0, 0, 0),
++                    Qt::AlignVCenter | Qt::AlignLeft,
++                    QStringLiteral("\u8981\u63A5\u7684\u6B4C\u9084\u6C92\u6709\u6BB5\u843D\u8CC7\u6599"));
++            return;
++        }
++        const double w = width();
++        const QRectF band(0, 5, w, height() - 5);
++        for (const Phrase& p : a.targetPhrases) {
++            const double x0 = p.startSec / duration * w;
++            const double x1 = p.endSec / duration * w;
++            QColor color = phraseColor(p.label);
++            color.setAlphaF(static_cast<float>(0.4 + 0.6 * qBound(0.0, p.energy, 1.0)));
++            painter.fillRect(QRectF(x0, band.top(), qMax(1.0, x1 - x0 - 1), band.height()), color);
++        }
++        const int highlighted = pBridge->model()->highlightedOption();
++        for (int i = a.options.size() - 1; i >= 0; --i) {
++            const double x = a.options.at(i).entrySec / duration * w;
++            const bool hot = i == highlighted;
++            QPolygonF triangle;
++            const double s = hot ? 5.5 : 3.5;
++            triangle << QPointF(x - s, 0) << QPointF(x + s, 0) << QPointF(x, s * 1.4);
++            painter.setPen(Qt::NoPen);
++            painter.setBrush(hot ? QColor(255, 214, 10) : QColor(255, 255, 255, 190));
++            painter.drawPolygon(triangle);
++            if (hot) {
++                painter.setPen(QPen(QColor(255, 214, 10), 1.5));
++                painter.drawLine(QPointF(x, 0), QPointF(x, height()));
++            }
++        }
++    }
++};
++
++/// One suggested transition: text plus a "schedule" button. Hovering it
++/// highlights the matching markers on the waveform overviews.
++class OptionRow : public QWidget {
++  public:
++    OptionRow(const Option& option, int index, QWidget* pParent)
++            : QWidget(pParent),
++              m_index(index),
++              m_boundarySec(option.boundarySec) {
++        auto* pLayout = new QHBoxLayout(this);
++        pLayout->setContentsMargins(6, 3, 6, 3);
++        pLayout->setSpacing(6);
++        auto* pText = new QVBoxLayout();
++        pText->setSpacing(0);
++        auto* pMain = new QLabel(option.main, this);
++        pMain->setObjectName(QStringLiteral("KmeansCountdown"));
++        auto* pSub = new QLabel(option.sub, this);
++        pSub->setObjectName(QStringLiteral("KmeansMuted"));
++        pSub->setWordWrap(true);
++        pText->addWidget(pMain);
++        pText->addWidget(pSub);
++        pLayout->addLayout(pText, 1);
++        auto* pScore = new QLabel(QString::number(option.score, 'f', 2), this);
++        pScore->setObjectName(QStringLiteral("KmeansMuted"));
++        pLayout->addWidget(pScore);
++        m_pButton = new QPushButton(QStringLiteral("\u6392\u7A0B"), this);
++        m_pButton->setToolTip(QStringLiteral("\u628A\u8981\u63A5\u7684\u6B4C\u8F09\u5165\u6C92\u5728\u64AD\u7684 deck\u3001\u5C0D\u6E96\u5207\u5165\u9EDE\u3001\u958B Sync\uFF0C\u5728\u9019\u500B\u6BB5\u843D\u908A\u754C\u81EA\u52D5\u6309\u4E0B play"));
++        m_pButton->setCursor(Qt::PointingHandCursor);
++        pLayout->addWidget(m_pButton);
++    }
++    QPushButton* button() const {
++        return m_pButton;
++    }
++    double boundarySec() const {
++        return m_boundarySec;
++    }
++
++  protected:
++    void enterEvent(QEnterEvent*) override {
++        if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++            pBridge->model()->setHighlightedOption(m_index);
++        }
++    }
++    void leaveEvent(QEvent*) override {
++        KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++        if (pBridge && pBridge->model()->highlightedOption() == m_index) {
++            pBridge->model()->setHighlightedOption(-1);
++        }
++    }
++
++  private:
++    int m_index;
++    double m_boundarySec;
++    QPushButton* m_pButton;
++};
++
++WKmeansPanel::WKmeansPanel(QWidget* pParent)
++        : QWidget(pParent),
++          m_pMap(nullptr),
++          m_pK(nullptr),
++          m_pAutoK(nullptr),
++          m_pMapInfo(nullptr),
++          m_updatingSettings(false),
++          m_pNowLabel(nullptr),
++          m_pTree(nullptr),
++          m_pWhere(nullptr),
++          m_pCountdown(nullptr),
++          m_pTargetLabel(nullptr),
++          m_pStrip(nullptr),
++          m_pOptions(nullptr),
++          m_optionsDirty(false),
++          m_pArmedRow(nullptr),
++          m_pArmedLabel(nullptr),
++          m_pHint(nullptr),
++          m_pMessage(nullptr),
++          m_pOffline(nullptr),
++          m_pTimer(new QTimer(this)),
++          m_pMessageTimer(new QTimer(this)) {
++    setObjectName(QStringLiteral("KmeansDjPanel"));
++    setAttribute(Qt::WA_StyledBackground, true);
++    setStyleSheet(kStyle);
++    QFont panelFont = font();
++    panelFont.setPixelSize(12);
++    setFont(panelFont);
++
++    auto* pLayout = new QHBoxLayout(this);
++    pLayout->setContentsMargins(6, 4, 6, 4);
++    pLayout->setSpacing(8);
++    pLayout->addWidget(buildMapColumn(), 0);
++    pLayout->addWidget(buildTreeColumn(), 5);
++    pLayout->addWidget(buildAssistColumn(), 6);
++
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        m_pOffline->setText(QStringLiteral("k-means DJ \u6A4B\u6C92\u6709\u555F\u7528\uFF08\u74B0\u5883\u8B8A\u6578 MIXXX_KMEANSDJ=0\uFF1F\uFF09"));
++        m_pOffline->show();
++        return;
++    }
++    Model* pModel = pBridge->model();
++    connect(pModel, &Model::mapChanged, this, &WKmeansPanel::slotMapChanged);
++    connect(pModel, &Model::treeChanged, this, &WKmeansPanel::slotTreeChanged);
++    connect(pModel, &Model::assistChanged, this, &WKmeansPanel::slotAssistChanged);
++    connect(pModel, &Model::highlightChanged, m_pStrip, [this]() { m_pStrip->update(); });
++    connect(pModel, &Model::message, this, &WKmeansPanel::slotMessage);
++    connect(pBridge, &KmeansDjBridge::armChanged, this, &WKmeansPanel::slotTick);
++    connect(pBridge, &KmeansDjBridge::armChanged, this, &WKmeansPanel::slotAssistChanged);
++
++    connect(m_pTimer, &QTimer::timeout, this, &WKmeansPanel::slotTick);
++    m_pTimer->start(50);
++    m_pMessageTimer->setSingleShot(true);
++    connect(m_pMessageTimer, &QTimer::timeout, m_pMessage, &QLabel::hide);
++
++    slotMapChanged();
++    slotTreeChanged();
++    slotAssistChanged();
++    // Ask the backend for everything (e.g. after a skin reload).
++    pBridge->sendUiAction(QStringLiteral("refresh"));
++}
++
++QWidget* WKmeansPanel::buildMapColumn() {
++    auto* pColumn = new QWidget(this);
++    auto* pLayout = new QVBoxLayout(pColumn);
++    pLayout->setContentsMargins(0, 0, 0, 0);
++    pLayout->setSpacing(2);
++
++    auto* pHeader = new QHBoxLayout();
++    pHeader->setSpacing(4);
++    pHeader->addWidget(makeLabel(QStringLiteral("k-means \u5206\u7FA4"), QStringLiteral("KmeansTitle"), pColumn));
++    pHeader->addStretch(1);
++    pHeader->addWidget(makeLabel(QStringLiteral("k"), QString(), pColumn));
++    m_pK = new QSpinBox(pColumn);
++    m_pK->setRange(2, 12);
++    m_pK->setToolTip(QStringLiteral("\u7FA4\u6578\u3002\u624B\u52D5\u6539 k \u6703\u95DC\u6389\u81EA\u52D5\u9078 k"));
++    pHeader->addWidget(m_pK);
++    m_pAutoK = new QCheckBox(QStringLiteral("\u81EA\u52D5"), pColumn);
++    m_pAutoK->setToolTip(QStringLiteral("\u7528\u8F2A\u5ED3\u4FC2\u6578\u81EA\u52D5\u9078\u7FA4\u6578"));
++    pHeader->addWidget(m_pAutoK);
++    auto* pWeb = new QToolButton(pColumn);
++    pWeb->setText(QStringLiteral("3D"));
++    pWeb->setToolTip(QStringLiteral("\u5728\u700F\u89BD\u5668\u6253\u958B 3D \u5206\u7FA4\u5716\uFF08\u5C55\u793A\u7528\uFF09"));
++    pWeb->setCursor(Qt::PointingHandCursor);
++    connect(pWeb, &QToolButton::clicked, this, []() {
++        QDesktopServices::openUrl(QUrl(QStringLiteral("http://127.0.0.1:8000/")));
++    });
++    pHeader->addWidget(pWeb);
++    pLayout->addLayout(pHeader);
++
++    m_pMap = new WKmeansMap(pColumn);
++    m_pMap->setMinimumSize(180, 180);
++    pLayout->addWidget(m_pMap, 1);
++    m_pMapInfo = makeLabel(QString(), QStringLiteral("KmeansMuted"), pColumn);
++    pLayout->addWidget(m_pMapInfo);
++
++    connect(m_pK, &QSpinBox::valueChanged, this, [this](int k) {
++        if (m_updatingSettings) {
++            return;
++        }
++        if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++            pBridge->sendUiAction(QStringLiteral("set_k"), QJsonObject{{QStringLiteral("k"), k}});
++        }
++    });
++    connect(m_pAutoK, &QCheckBox::toggled, this, [this](bool on) {
++        if (m_updatingSettings) {
++            return;
++        }
++        if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++            pBridge->sendUiAction(QStringLiteral("auto_k"), QJsonObject{{QStringLiteral("on"), on}});
++        }
++    });
++    connect(m_pMap, &WKmeansMap::trackClicked, this, &WKmeansPanel::selectTarget);
++    connect(m_pMap, &WKmeansMap::trackDoubleClicked, this, &WKmeansPanel::loadTrack);
++    pColumn->setMinimumWidth(230);
++    pColumn->setMaximumWidth(360);
++    return pColumn;
++}
++
++QWidget* WKmeansPanel::buildTreeColumn() {
++    auto* pColumn = new QWidget(this);
++    auto* pLayout = new QVBoxLayout(pColumn);
++    pLayout->setContentsMargins(0, 0, 0, 0);
++    pLayout->setSpacing(2);
++    auto* pHeader = new QHBoxLayout();
++    pHeader->addWidget(makeLabel(QStringLiteral("\u63A8\u85A6\u4E0B\u4E00\u9996"), QStringLiteral("KmeansTitle"), pColumn));
++    m_pNowLabel = makeLabel(QString(), QStringLiteral("KmeansMuted"), pColumn);
++    m_pNowLabel->setTextFormat(Qt::RichText);
++    pHeader->addWidget(m_pNowLabel, 1);
++    pLayout->addLayout(pHeader);
++
++    m_pTree = new QTreeWidget(pColumn);
++    m_pTree->setColumnCount(5);
++    m_pTree->setHeaderLabels({QStringLiteral("\u66F2\u540D"),
++            QStringLiteral("\u8ABF"),
++            QStringLiteral("BPM"),
++            QStringLiteral("\u80FD\u91CF"),
++            QString()});
++    m_pTree->setRootIsDecorated(true);
++    m_pTree->setAlternatingRowColors(true);
++    m_pTree->setUniformRowHeights(true);
++    m_pTree->setIndentation(14);
++    m_pTree->setSelectionMode(QAbstractItemView::SingleSelection);
++    m_pTree->setFocusPolicy(Qt::NoFocus);
++    QHeaderView* pHeaderView = m_pTree->header();
++    pHeaderView->setStretchLastSection(false);
++    pHeaderView->setSectionResizeMode(0, QHeaderView::Stretch);
++    for (int c = 1; c < 5; ++c) {
++        pHeaderView->setSectionResizeMode(c, QHeaderView::ResizeToContents);
++    }
++    pLayout->addWidget(m_pTree, 1);
++    pLayout->addWidget(makeLabel(
++            QStringLiteral("\u9EDE\u4E00\u4E0B\uFF1A\u8A2D\u70BA\u8981\u63A5\u7684\u6B4C\u3000\u9EDE\u5169\u4E0B\u6216\u6309\u300C\u8F09\u5165\u300D\uFF1A\u653E\u5230\u6C92\u5728\u64AD\u7684 deck"),
++            QStringLiteral("KmeansMuted"),
++            pColumn));
++
++    connect(m_pTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* pItem) {
++        const int id = pItem->data(0, kTrackIdRole).toInt();
++        if (id >= 0) {
++            selectTarget(id);
++        } else {
++            pItem->setExpanded(!pItem->isExpanded());
++        }
++    });
++    connect(m_pTree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* pItem) {
++        const int id = pItem->data(0, kTrackIdRole).toInt();
++        if (id >= 0) {
++            loadTrack(id);
++        }
++    });
++    connect(m_pTree, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem* pItem) {
++        m_expanded.insert(pItem->data(0, kBranchRole).toString());
++    });
++    connect(m_pTree, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* pItem) {
++        m_expanded.remove(pItem->data(0, kBranchRole).toString());
++    });
++    return pColumn;
++}
++
++QWidget* WKmeansPanel::buildAssistColumn() {
++    auto* pColumn = new QWidget(this);
++    auto* pLayout = new QVBoxLayout(pColumn);
++    pLayout->setContentsMargins(0, 0, 0, 0);
++    pLayout->setSpacing(3);
++
++    auto* pHeader = new QHBoxLayout();
++    pHeader->addWidget(makeLabel(QStringLiteral("\u63A5\u6B4C\u52A9\u624B"), QStringLiteral("KmeansTitle"), pColumn));
++    m_pWhere = makeLabel(QString(), QStringLiteral("KmeansMuted"), pColumn);
++    pHeader->addWidget(m_pWhere, 1);
++    m_pOffline = makeLabel(QStringLiteral("\u5F8C\u7AEF\u672A\u9023\u7DDA\uFF1A\u8ACB\u57F7\u884C start-windows.bat"),
++            QStringLiteral("KmeansOffline"),
++            pColumn);
++    m_pOffline->hide();
++    pHeader->addWidget(m_pOffline);
++    pLayout->addLayout(pHeader);
++
++    m_pCountdown = makeLabel(QString(), QStringLiteral("KmeansCountdown"), pColumn);
++    QFont big = m_pCountdown->font();
++    big.setPixelSize(16);
++    big.setBold(true);
++    m_pCountdown->setFont(big);
++    pLayout->addWidget(m_pCountdown);
++
++    m_pTargetLabel = makeLabel(QString(), QString(), pColumn);
++    m_pTargetLabel->setTextFormat(Qt::RichText);
++    pLayout->addWidget(m_pTargetLabel);
++    m_pStrip = new PhraseStrip(pColumn);
++    pLayout->addWidget(m_pStrip);
++
++    m_pArmedRow = new QWidget(pColumn);
++    m_pArmedRow->setObjectName(QStringLiteral("KmeansArmed"));
++    m_pArmedRow->setAttribute(Qt::WA_StyledBackground, true);
++    auto* pArmed = new QHBoxLayout(m_pArmedRow);
++    pArmed->setContentsMargins(6, 2, 4, 2);
++    m_pArmedLabel = makeLabel(QString(), QStringLiteral("KmeansCountdown"), m_pArmedRow);
++    pArmed->addWidget(m_pArmedLabel, 1);
++    auto* pCancel = new QPushButton(QStringLiteral("\u53D6\u6D88"), m_pArmedRow);
++    pCancel->setObjectName(QStringLiteral("KmeansCancel"));
++    pArmed->addWidget(pCancel);
++    m_pArmedRow->hide();
++    pLayout->addWidget(m_pArmedRow);
++    connect(pCancel, &QPushButton::clicked, this, []() {
++        if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++            pBridge->cancelArmFromUi();
++        }
++    });
++
++    m_pOptions = new QListWidget(pColumn);
++    m_pOptions->setSelectionMode(QAbstractItemView::NoSelection);
++    m_pOptions->setFocusPolicy(Qt::NoFocus);
++    m_pOptions->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
++    pLayout->addWidget(m_pOptions, 1);
++
++    m_pHint = makeLabel(QString(), QStringLiteral("KmeansHint"), pColumn);
++    m_pHint->setWordWrap(true);
++    m_pHint->hide();
++    pLayout->addWidget(m_pHint);
++    m_pMessage = makeLabel(QString(), QStringLiteral("KmeansMessage"), pColumn);
++    m_pMessage->hide();
++    pLayout->addWidget(m_pMessage);
++    return pColumn;
++}
++
++void WKmeansPanel::slotMapChanged() {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    const MapData& map = pBridge->model()->map();
++    m_updatingSettings = true;
++    m_pK->setMaximum(qMax(2, map.kMax));
++    if (map.k > 0) {
++        m_pK->setValue(map.k);
++    }
++    m_pAutoK->setChecked(map.autoK);
++    m_updatingSettings = false;
++    m_pMapInfo->setText(map.points.isEmpty()
++                    ? QString()
++                    : QStringLiteral("%1 \u9996 \u00B7 %2 \u7FA4%3 \u00B7 \u8D8A\u4EAE\u80FD\u91CF\u8D8A\u9AD8")
++                              .arg(map.points.size())
++                              .arg(map.clusters.size())
++                              .arg(map.autoK ? QStringLiteral("\uFF08\u81EA\u52D5 %1\u2013%2\uFF09")
++                                                       .arg(map.autoMin)
++                                                       .arg(map.autoMax)
++                                             : QString()));
++    m_pMap->update();
++    markTarget();
++}
++
++void WKmeansPanel::slotTreeChanged() {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    const TreeData& tree = pBridge->model()->tree();
++    m_pTree->clear();
++    if (!tree.valid) {
++        m_pNowLabel->setText(QStringLiteral("\uFF08\u5728 Mixxx \u64AD\u4E00\u9996\u6B4C\u5C31\u6703\u51FA\u73FE\u63A8\u85A6\uFF09"));
++        return;
++    }
++    m_pNowLabel->setText(QStringLiteral("\u6B63\u5728\u64AD\uFF1A<b style='color:#fff'>%1</b> \u00B7 %2 \u00B7 %3 BPM")
++                                 .arg(tree.nowTitle.toHtmlEscaped(),
++                                         tree.nowKey,
++                                         QString::number(tree.nowBpm, 'f', 1)));
++
++    auto addBranch = [this](const TreeBranch& branch, const QString& key, const QString& title,
++                             bool expandByDefault) {
++        auto* pBranch = new QTreeWidgetItem(m_pTree);
++        pBranch->setText(0, QStringLiteral("%1 (%2)").arg(title).arg(branch.tracks.size()));
++        pBranch->setIcon(0, dotIcon(branch.hex));
++        pBranch->setForeground(0, branch.hex.lighter(120));
++        QFont bold = pBranch->font(0);
++        bold.setBold(true);
++        pBranch->setFont(0, bold);
++        pBranch->setData(0, kTrackIdRole, -1);
++        pBranch->setData(0, kBranchRole, key);
++        pBranch->setToolTip(0, branch.subtitle);
++        for (const TreeTrack& t : branch.tracks) {
++            auto* pItem = new QTreeWidgetItem(pBranch);
++            pItem->setText(0, t.title);
++            pItem->setData(0, kTrackIdRole, t.trackId);
++            pItem->setText(1, t.key);
++            const QString bpmDelta = t.deltaBpmPct == 0.0
++                    ? QString()
++                    : QStringLiteral(" (%1%2%)")
++                              .arg(t.deltaBpmPct > 0 ? QStringLiteral("+") : QString())
++                              .arg(t.deltaBpmPct, 0, 'f', 1);
++            pItem->setText(2, QString::number(t.bpm, 'f', 1) + bpmDelta);
++            const QString arrow = t.deltaEnergy > 0.1
++                    ? QStringLiteral(" \u2191")
++                    : (t.deltaEnergy < -0.1 ? QStringLiteral(" \u2193") : QStringLiteral(" \u2192"));
++            pItem->setText(3,
++                    t.energy < 0 ? QStringLiteral("\u2014")
++                                 : QString::number(t.energy, 'f', 2) + arrow);
++            pItem->setForeground(3,
++                    withEnergy(branch.hex, t.energy < 0 ? 0.5 : t.energy).lighter(140));
++            pItem->setToolTip(0,
++                    QStringLiteral("%1\n%2\n\u8ABF\u6027\u5DEE %3 \u00B7 BPM %4 \u00B7 \u80FD\u91CF %5")
++                            .arg(t.title,
++                                    t.artist,
++                                    QString::number(t.deltaKey),
++                                    bpmDelta.isEmpty() ? QStringLiteral("\u76F8\u540C")
++                                                       : bpmDelta.trimmed(),
++                                    QString::number(t.deltaEnergy, 'f', 2)));
++            auto* pLoad = new QToolButton(m_pTree);
++            pLoad->setText(QStringLiteral("\u8F09\u5165"));
++            pLoad->setToolTip(QStringLiteral("\u653E\u5230\u6C92\u5728\u64AD\u7684 deck"));
++            pLoad->setCursor(Qt::PointingHandCursor);
++            const int id = t.trackId;
++            connect(pLoad, &QToolButton::clicked, this, [this, id]() { loadTrack(id); });
++            m_pTree->setItemWidget(pItem, 4, pLoad);
++        }
++        if (!m_seenBranches.contains(key)) {
++            m_seenBranches.insert(key);
++            if (expandByDefault) {
++                m_expanded.insert(key);
++            }
++        }
++        pBranch->setExpanded(m_expanded.contains(key));
++    };
++
++    addBranch(tree.same,
++            QStringLiteral("same"),
++            QStringLiteral("\u7FA4\u5167\uFF1A%1\uFF08\u7DAD\u6301\u6C1B\u570D\uFF09").arg(tree.same.name),
++            true);
++    for (const TreeBranch& branch : tree.bridges) {
++        addBranch(branch,
++                QStringLiteral("to:") + branch.name,
++                QStringLiteral("\u63DB\u5230\u300C%1\u300D").arg(branch.name),
++                false);
++    }
++    markTarget();
++}
++
++void WKmeansPanel::markTarget() {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge || !m_pTree) {
++        return;
++    }
++    int target = pBridge->model()->assist().targetId;
++    if (target < 0) {
++        target = pBridge->model()->map().target;
++    }
++    for (int i = 0; i < m_pTree->topLevelItemCount(); ++i) {
++        QTreeWidgetItem* pBranch = m_pTree->topLevelItem(i);
++        for (int j = 0; j < pBranch->childCount(); ++j) {
++            QTreeWidgetItem* pItem = pBranch->child(j);
++            const bool isTarget = pItem->data(0, kTrackIdRole).toInt() == target;
++            // The highlighted row follows the target, wherever it was picked.
++            pItem->setSelected(isTarget);
++            QFont font = pItem->font(0);
++            font.setBold(isTarget);
++            pItem->setFont(0, font);
++            pItem->setForeground(0, isTarget ? QColor(255, 214, 10) : QColor(0xd6, 0xda, 0xe2));
++        }
++    }
++}
++
++void WKmeansPanel::slotAssistChanged() {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    const AssistData& a = pBridge->model()->assist();
++    if (a.targetId >= 0) {
++        const QString where = a.targetDeck.isEmpty()
++                ? QStringLiteral("\u5C1A\u672A\u8F09\u5165")
++                : QStringLiteral("\u5DF2\u5728 %1").arg(deckName(a.targetDeck));
++        m_pTargetLabel->setText(QStringLiteral("\u8981\u63A5\uFF1A<b style='color:#FFD60A'>%1</b>\u3000<span style='color:#8a90a0'>%2</span>")
++                                        .arg(a.targetTitle.toHtmlEscaped(), where));
++    } else {
++        m_pTargetLabel->setText(QStringLiteral(
++                "<span style='color:#8a90a0'>\u5728\u5DE6\u908A\u7684\u5716\u6216\u63A8\u85A6\u6E05\u55AE\u9EDE\u4E00\u9996\u6B4C\uFF0C\u8A2D\u70BA\u8981\u63A5\u7684\u6B4C</span>"));
++    }
++    m_pStrip->update();
++
++    // Rebuild the option rows only when the options really changed.
++    QString key = QString::number(a.targetId);
++    for (const Option& o : a.options) {
++        key += QStringLiteral("|%1/%2/%3").arg(o.boundarySec).arg(o.entrySec).arg(o.main);
++    }
++    if (pBridge->isArmed()) {
++        key += QStringLiteral("|armed:%1").arg(pBridge->armedAtSec());
++    }
++    // Never reorder the rows under the mouse pointer: the user is about to
++    // click one. The update is applied as soon as the pointer leaves.
++    if (key != m_optionsKey && m_pOptions->underMouse() && m_pOptions->count() > 0) {
++        m_optionsDirty = true;
++    } else if (key != m_optionsKey) {
++        m_optionsDirty = false;
++        m_optionsKey = key;
++        m_pOptions->clear();
++        for (int i = 0; i < a.options.size(); ++i) {
++            const Option option = a.options.at(i);
++            auto* pItem = new QListWidgetItem(m_pOptions);
++            auto* pRow = new OptionRow(option, i, m_pOptions);
++            const int targetId = a.targetId;
++            connect(pRow->button(), &QPushButton::clicked, this, [targetId, option]() {
++                if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++                    pBridge->sendUiAction(QStringLiteral("launch"),
++                            QJsonObject{{QStringLiteral("targetId"), targetId},
++                                    {QStringLiteral("entrySec"), option.entrySec},
++                                    {QStringLiteral("boundarySec"), option.boundarySec}});
++                }
++            });
++            if (pBridge->isArmed() &&
++                    std::abs(pBridge->armedAtSec() - option.boundarySec) < 0.01) {
++                pRow->button()->setText(QStringLiteral("\u5DF2\u6392\u7A0B"));
++                pRow->button()->setEnabled(false);
++                pRow->setObjectName(QStringLiteral("KmeansArmedRow"));
++                pRow->setAttribute(Qt::WA_StyledBackground, true);
++            }
++            pItem->setSizeHint(pRow->sizeHint());
++            m_pOptions->setItemWidget(pItem, pRow);
++        }
++    }
++    m_pHint->setText(a.hint);
++    m_pHint->setVisible(!a.hint.isEmpty());
++    markTarget();
++}
++
++void WKmeansPanel::slotTick() {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    if (m_optionsDirty && !m_pOptions->underMouse()) {
++        slotAssistChanged();
++    } else if (m_optionsDirty) {
++        // Rows are frozen under the pointer: disable the ones whose phrase
++        // boundary has already passed instead of moving them.
++        const QString leader = pBridge->currentDeckGroup();
++        const double leaderPos = leader.isEmpty() ? 0.0 : pBridge->deckPositionSec(leader);
++        for (int i = 0; i < m_pOptions->count(); ++i) {
++            auto* pRow = dynamic_cast<OptionRow*>(m_pOptions->itemWidget(m_pOptions->item(i)));
++            if (pRow && pRow->button()->isEnabled() && pRow->boundarySec() <= leaderPos) {
++                pRow->button()->setEnabled(false);
++                pRow->button()->setText(QStringLiteral("\u5DF2\u904E"));
++            }
++        }
++    }
++    const double age = pBridge->secondsSinceBackend();
++    const bool offline = age < 0 || age > 8.0;
++    m_pOffline->setVisible(offline);
++    if (offline) {
++        QString text;
++        switch (pBridge->backendState()) {
++        case KmeansDjBridge::BackendState::NotInstalled:
++            text = QStringLiteral("\u5F8C\u7AEF\u672A\u9023\u7DDA\uFF1A\u9084\u6C92\u5B89\u88DD\u63D2\u4EF6\uFF08\u57F7\u884C install-windows.bat\uFF09");
++            break;
++        case KmeansDjBridge::BackendState::Started:
++            text = QStringLiteral("\u5F8C\u7AEF\u555F\u52D5\u4E2D\u2026");
++            break;
++        case KmeansDjBridge::BackendState::Failed:
++            text = QStringLiteral("\u5F8C\u7AEF\u555F\u52D5\u5931\u6557\uFF0C\u7D00\u9304\u5728 ") + pBridge->backendLogPath();
++            break;
++        default:
++            text = QStringLiteral("\u5F8C\u7AEF\u672A\u9023\u7DDA");
++            break;
++        }
++        if (m_pOffline->text() != text) {
++            m_pOffline->setText(text);
++        }
++    }
++
++    const QString deck = pBridge->currentDeckGroup();
++    const int trackId = deck.isEmpty() ? -1 : pBridge->deckTrackNumber(deck);
++    const Structure* pStructure = trackId >= 0
++            ? pBridge->model()->structureFor(deck, trackId)
++            : nullptr;
++    const double pos = deck.isEmpty() ? 0.0 : pBridge->deckPositionSec(deck);
++    if (deck.isEmpty()) {
++        m_pWhere->setText(QString());
++        m_pCountdown->setText(QStringLiteral("Mixxx \u6C92\u6709\u5728\u64AD\u653E"));
++        m_pCountdown->setStyleSheet(QString());
++    } else if (!pStructure) {
++        m_pWhere->setText(deckName(deck));
++        m_pCountdown->setText(QStringLiteral("\u6B63\u5728\u5206\u6790\u9019\u9996\u7684\u6BB5\u843D\u2026"));
++        m_pCountdown->setStyleSheet(QString());
++    } else {
++        const PositionInfo info = positionInfo(*pStructure, pos);
++        const QString phrase = info.phrase >= 0 && info.phrase < pStructure->phrases.size()
++                ? pStructure->phrases.at(info.phrase).labelText
++                : QString();
++        m_pWhere->setText(QStringLiteral("%1 \u00B7 \u7B2C %2 \u5C0F\u7BC0 \u00B7 \u7B2C %3 \u62CD \u00B7 %4")
++                                  .arg(deckName(deck))
++                                  .arg(info.bar)
++                                  .arg(info.beat)
++                                  .arg(phrase));
++        if (info.nextPhrase >= 0) {
++            const QString next = pStructure->phrases.at(info.nextPhrase).labelText;
++            m_pCountdown->setText(QStringLiteral("\u4E0B\u4E00\u6BB5\uFF08%1\uFF09\uFF1A%2 \u5C0F\u7BC0 %3 \u62CD")
++                                          .arg(next)
++                                          .arg(info.barsToNext)
++                                          .arg(info.beatsRemainder));
++            m_pCountdown->setStyleSheet(info.beatsToNext <= 8.0
++                            ? QStringLiteral("color: #F6BD16;")
++                            : QString());
++        } else {
++            m_pCountdown->setText(QStringLiteral("\u6700\u5F8C\u4E00\u6BB5"));
++            m_pCountdown->setStyleSheet(QString());
++        }
++    }
++
++    if (pBridge->isArmed()) {
++        const QString leader = pBridge->armedLeader();
++        const Structure* pLeader = pBridge->model()->structureFor(
++                leader, pBridge->deckTrackNumber(leader));
++        const double period = pLeader ? pLeader->period : 0.5;
++        const int beats = qMax(0,
++                static_cast<int>(std::lround(
++                        (pBridge->armedAtSec() - pBridge->deckPositionSec(leader)) / period)));
++        m_pArmedLabel->setText(QStringLiteral("\u5DF2\u6392\u7A0B\uFF1A%1 \u6703\u5728 %2 \u5C0F\u7BC0 %3 \u62CD\u5F8C\u81EA\u52D5\u8D77\u64AD")
++                                       .arg(deckName(pBridge->armedDeck()))
++                                       .arg(beats / 4)
++                                       .arg(beats % 4));
++        m_pArmedRow->show();
++    } else {
++        m_pArmedRow->hide();
++    }
++}
++
++void WKmeansPanel::slotMessage(const QString& text) {
++    m_pMessage->setText(text);
++    m_pMessage->show();
++    m_pMessageTimer->start(6000);
++}
++
++void WKmeansPanel::selectTarget(int trackId) {
++    if (KmeansDjBridge* pBridge = KmeansDjBridge::instance()) {
++        pBridge->sendUiAction(QStringLiteral("select_target"),
++                QJsonObject{{QStringLiteral("trackId"), trackId}});
++    }
++}
++
++void WKmeansPanel::loadTrack(int trackId) {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    const QString error = pBridge->loadToFreeDeck(trackId);
++    if (!error.isEmpty()) {
++        slotMessage(QStringLiteral("\u7121\u6CD5\u8F09\u5165\uFF1A") + loadErrorText(error));
++        return;
++    }
++    // Loading a track also makes it the transition target.
++    selectTarget(trackId);
++}
++
++} // namespace kmeansdj
+diff --git a/src/kmeansdj/wkmeanspanel.h b/src/kmeansdj/wkmeanspanel.h
+new file mode 100644
+index 0000000..a3e1661
+--- /dev/null
++++ b/src/kmeansdj/wkmeanspanel.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++#include <QSet>
++#include <QString>
++#include <QWidget>
++
++class QCheckBox;
++class QLabel;
++class QListWidget;
++class QPushButton;
++class QSpinBox;
++class QTimer;
++class QTreeWidget;
++class QTreeWidgetItem;
++
++namespace kmeansdj {
++
++class WKmeansMap;
++class PhraseStrip;
++
++/// The k-means DJ panel placed in the skin with <KmeansDJ>:
++///  - 2D cluster map (key angle, BPM radius, energy brightness) with the
++///    number of clusters / auto-k settings,
++///  - recommendation tree: "same cluster" and one folder per other cluster
++///    (the best bridges into it); every track loads with one click into a
++///    deck that is not playing,
++///  - transition assistant: countdown to the next phrase of the playing
++///    track, the target's phrases and all suggested transitions, each with a
++///    button that schedules the automatic start.
++class WKmeansPanel : public QWidget {
++    Q_OBJECT
++  public:
++    explicit WKmeansPanel(QWidget* pParent = nullptr);
++
++  private slots:
++    void slotMapChanged();
++    void slotTreeChanged();
++    void slotAssistChanged();
++    void slotTick();
++    void slotMessage(const QString& text);
++
++  private:
++    QWidget* buildMapColumn();
++    QWidget* buildTreeColumn();
++    QWidget* buildAssistColumn();
++    void selectTarget(int trackId);
++    void loadTrack(int trackId);
++    void markTarget();
++
++    WKmeansMap* m_pMap;
++    QSpinBox* m_pK;
++    QCheckBox* m_pAutoK;
++    QLabel* m_pMapInfo;
++    bool m_updatingSettings;
++
++    QLabel* m_pNowLabel;
++    QTreeWidget* m_pTree;
++    QSet<QString> m_expanded;
++    QSet<QString> m_seenBranches;
++
++    QLabel* m_pWhere;
++    QLabel* m_pCountdown;
++    QLabel* m_pTargetLabel;
++    PhraseStrip* m_pStrip;
++    QListWidget* m_pOptions;
++    QString m_optionsKey;
++    bool m_optionsDirty;
++    QWidget* m_pArmedRow;
++    QLabel* m_pArmedLabel;
++    QLabel* m_pHint;
++    QLabel* m_pMessage;
++    QLabel* m_pOffline;
++    QTimer* m_pTimer;
++    QTimer* m_pMessageTimer;
++};
++
++} // namespace kmeansdj
+diff --git a/src/library/analysis/dlganalysis.cpp b/src/library/analysis/dlganalysis.cpp
+index b922240..d653183 100644
+--- a/src/library/analysis/dlganalysis.cpp
++++ b/src/library/analysis/dlganalysis.cpp
+@@ -1,9 +1,16 @@
+ #include "library/analysis/dlganalysis.h"
+ 
++#include <QComboBox>
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QLabel>
++
+ #include "analyzer/analyzerprogress.h"
+ #include "analyzer/analyzerscheduledtrack.h"
+ #include "library/analysis/ui_dlganalysis.h"
+ #include "library/dao/trackschema.h"
++#include "kmeansdj/kmeansdjbridge.h"
++#include "kmeansdj/kmeansdjmodel.h"
+ #include "library/library.h"
+ #include "moc_dlganalysis.cpp"
+ #include "util/assert.h"
+@@ -15,7 +22,10 @@ DlgAnalysis::DlgAnalysis(WLibrary* parent,
+                        Library* pLibrary)
+         : QWidget(parent),
+           m_pConfig(pConfig),
+-          m_bAnalysisActive(false) {
++          m_bAnalysisActive(false),
++          m_pAnalyzeWhat(nullptr),
++          m_pKmeansProgress(nullptr),
++          m_kmeansPending(false) {
+     setupUi(this);
+     m_songsButtonGroup.addButton(radioButtonRecentlyAdded);
+     m_songsButtonGroup.addButton(radioButtonAllSongs);
+@@ -91,9 +101,155 @@ DlgAnalysis::DlgAnalysis(WLibrary* parent,
+             m_pAnalysisLibraryTableView,
+             &WAnalysisLibraryTableView::setSelectedClick);
+ 
++    // k-means DJ: drop-down to choose what the "Analyze" button analyzes,
++    // and a label for the progress of the analysis done by the backend.
++    m_pAnalyzeWhat = new QComboBox(LibraryFeatureControls);
++    m_pAnalyzeWhat->setFocusPolicy(Qt::NoFocus);
++    m_pAnalyzeWhat->setObjectName(QStringLiteral("KmeansAnalyzeWhat"));
++    // Skins do not style a combo box here; match the dark library controls.
++    m_pAnalyzeWhat->setStyleSheet(QStringLiteral(
++            "QComboBox#KmeansAnalyzeWhat { background: #2b2b2b; color: #d2d2d2;"
++            "  border: 1px solid #4a4a4a; border-radius: 2px; padding: 1px 18px 1px 6px;"
++            "  margin: 0 3px; }"
++            "QComboBox#KmeansAnalyzeWhat:hover { border-color: #888888; }"
++            "QComboBox#KmeansAnalyzeWhat:disabled { color: #777777; }"
++            "QComboBox#KmeansAnalyzeWhat QAbstractItemView { background: #1f1f1f;"
++            "  color: #d2d2d2; selection-background-color: #3a4a6a; border: 1px solid #4a4a4a; }"));
++    m_pAnalyzeWhat->addItem(QStringLiteral("Mixxx\uFF1ABPM\u3001\u8ABF\u6027\u3001ReplayGain"),
++            static_cast<int>(AnalyzeWhat::Mixxx));
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (pBridge) {
++        m_pAnalyzeWhat->addItem(QStringLiteral("k-means\uFF1A\u80FD\u91CF"),
++                static_cast<int>(AnalyzeWhat::Energy));
++        m_pAnalyzeWhat->addItem(QStringLiteral("k-means\uFF1A\u6BB5\u843D\uFF08\u63A5\u6B4C\u52A9\u624B\uFF09"),
++                static_cast<int>(AnalyzeWhat::Phrases));
++        m_pAnalyzeWhat->addItem(QStringLiteral("\u5206\u6790\u5168\u90E8"),
++                static_cast<int>(AnalyzeWhat::All));
++    }
++    m_pAnalyzeWhat->setItemData(0,
++            QStringLiteral("Mixxx \u5167\u5EFA\u7684\u5206\u6790\uFF1Abeatgrid\u3001\u8ABF\u6027\u3001ReplayGain"),
++            Qt::ToolTipRole);
++    if (pBridge) {
++        m_pAnalyzeWhat->setItemData(1,
++                QStringLiteral("\u7528 librosa \u7B97\u97FF\u5EA6\u3001\u4EAE\u5EA6\u3001\u9F13\u9EDE\u5BC6\u5EA6\uFF0C\u7B97\u5B8C\u6703\u91CD\u65B0\u5206\u7FA4"),
++                Qt::ToolTipRole);
++        m_pAnalyzeWhat->setItemData(2,
++                QStringLiteral("\u7528 Mixxx \u7684 beatgrid \u627E\u5C0F\u7BC0\u7DDA\u548C 8 \u5C0F\u7BC0\u6BB5\u843D\uFF0C\u7D66\u63A5\u6B4C\u52A9\u624B\u7528"),
++                Qt::ToolTipRole);
++        m_pAnalyzeWhat->setItemData(3,
++                QStringLiteral("\u5148\u505A Mixxx \u7684\u5206\u6790\uFF0C\u5B8C\u6210\u5F8C\u518D\u7B97\u80FD\u91CF\u548C\u6BB5\u843D"),
++                Qt::ToolTipRole);
++    }
++    const ConfigKey whatKey(QStringLiteral("[KmeansDJ]"), QStringLiteral("analyze_what"));
++    const int savedIndex = m_pAnalyzeWhat->findData(m_pConfig->getValue(whatKey, 0));
++    m_pAnalyzeWhat->setCurrentIndex(savedIndex >= 0 ? savedIndex : 0);
++    connect(m_pAnalyzeWhat,
++            &QComboBox::currentIndexChanged,
++            this,
++            [this, whatKey](int index) {
++                m_pConfig->setValue(whatKey, m_pAnalyzeWhat->itemData(index).toInt());
++                m_pAnalyzeWhat->setToolTip(
++                        m_pAnalyzeWhat->itemData(index, Qt::ToolTipRole).toString());
++            });
++    m_pAnalyzeWhat->setToolTip(
++            m_pAnalyzeWhat->itemData(m_pAnalyzeWhat->currentIndex(), Qt::ToolTipRole)
++                    .toString());
++    horizontalLayout->insertWidget(horizontalLayout->indexOf(pushButtonAnalyze), m_pAnalyzeWhat);
++
++    m_pKmeansProgress = new QLabel(LibraryFeatureControls);
++    m_pKmeansProgress->setObjectName(QStringLiteral("labelKmeansProgress"));
++    horizontalLayout->insertWidget(horizontalLayout->indexOf(labelProgress) + 1, m_pKmeansProgress);
++    if (pBridge) {
++        connect(pBridge->model(),
++                &kmeansdj::Model::jobsChanged,
++                this,
++                &DlgAnalysis::slotKmeansJobsChanged);
++        // A message from the backend (e.g. librosa missing) is shown here too.
++        connect(pBridge->model(), &kmeansdj::Model::message, m_pKmeansProgress, &QLabel::setText);
++    }
++
+     slotAnalysisActive(m_bAnalysisActive);
+ }
+ 
++DlgAnalysis::AnalyzeWhat DlgAnalysis::selectedAnalysis() const {
++    return static_cast<AnalyzeWhat>(m_pAnalyzeWhat->currentData().toInt());
++}
++
++bool DlgAnalysis::isKmeansRunning() const {
++    const KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return false;
++    }
++    const kmeansdj::JobsData& jobs = pBridge->model()->jobs();
++    return jobs.energy.running || jobs.structure.running;
++}
++
++void DlgAnalysis::updateAnalyzeButton() {
++    const bool busy = m_bAnalysisActive || m_kmeansPending || isKmeansRunning();
++    pushButtonAnalyze->setChecked(busy);
++    pushButtonAnalyze->setText(busy ? tr("Stop Analysis") : tr("Analyze"));
++    const bool tracksSelected = m_pAnalysisLibraryTableView->selectionModel()->hasSelection();
++    pushButtonAnalyze->setEnabled(busy || tracksSelected);
++    m_pAnalyzeWhat->setEnabled(!busy);
++}
++
++void DlgAnalysis::sendKmeansAnalysis(bool energy, bool phrases, bool refresh) {
++    KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    QJsonArray what;
++    if (energy) {
++        what.append(QStringLiteral("energy"));
++    }
++    if (phrases) {
++        what.append(QStringLiteral("structure"));
++    }
++    QJsonArray ids;
++    for (int id : std::as_const(m_kmeansTrackIds)) {
++        ids.append(id);
++    }
++    pBridge->sendUiAction(QStringLiteral("analyze"),
++            QJsonObject{{QStringLiteral("what"), what},
++                    {QStringLiteral("trackIds"), ids},
++                    // After Mixxx's own analysis the backend re-reads BPM,
++                    // key and beat grids from the database first.
++                    {QStringLiteral("refresh"), refresh}});
++    m_pKmeansProgress->setText(QStringLiteral("k-means\uFF1A\u958B\u59CB\u5206\u6790\u2026"));
++}
++
++void DlgAnalysis::slotKmeansJobsChanged() {
++    const KmeansDjBridge* pBridge = KmeansDjBridge::instance();
++    if (!pBridge) {
++        return;
++    }
++    const kmeansdj::JobsData& jobs = pBridge->model()->jobs();
++    QStringList parts;
++    auto describe = [&parts](const kmeansdj::JobState& job, const QString& name) {
++        if (job.running) {
++            QString text = QStringLiteral("%1 %2/%3").arg(name).arg(job.done).arg(job.todo);
++            if (!job.current.isEmpty()) {
++                text += QStringLiteral("\uFF08%1\uFF09").arg(job.current);
++            }
++            parts.append(text);
++        } else if (!job.result.isEmpty()) {
++            parts.append(QStringLiteral("%1\uFF1A%2").arg(name, job.result));
++        }
++    };
++    describe(jobs.energy, QStringLiteral("\u80FD\u91CF"));
++    describe(jobs.structure, QStringLiteral("\u6BB5\u843D"));
++    m_pKmeansProgress->setText(parts.isEmpty()
++                    ? QString()
++                    : QStringLiteral("k-means ") + parts.join(QStringLiteral("\u3000")));
++    m_pKmeansProgress->setToolTip(
++            QStringLiteral("\u66F2\u5EAB\u88E1\u5DF2\u5206\u6790\uFF1A\u80FD\u91CF %1/%2 \u9996\u3001\u6BB5\u843D %3/%4 \u9996")
++                    .arg(jobs.energy.ready)
++                    .arg(jobs.energy.total)
++                    .arg(jobs.structure.ready)
++                    .arg(jobs.structure.total));
++    updateAnalyzeButton();
++}
++
+ void DlgAnalysis::onShow() {
+     if (!radioButtonRecentlyAdded->isChecked() &&
+             !radioButtonAllSongs->isChecked()) {
+@@ -121,8 +277,7 @@ void DlgAnalysis::tableSelectionChanged(const QItemSelection& selected,
+                                        const QItemSelection& deselected) {
+     Q_UNUSED(selected);
+     Q_UNUSED(deselected);
+-    bool tracksSelected = m_pAnalysisLibraryTableView->selectionModel()->hasSelection();
+-    pushButtonAnalyze->setEnabled(tracksSelected || m_bAnalysisActive);
++    updateAnalyzeButton();
+ }
+ 
+ void DlgAnalysis::selectAll() {
+@@ -131,36 +286,65 @@ void DlgAnalysis::selectAll() {
+ 
+ void DlgAnalysis::analyze() {
+     //qDebug() << this << "analyze()";
+-    if (m_bAnalysisActive) {
+-        emit stopAnalysis();
+-    } else {
+-        QList<AnalyzerScheduledTrack> tracks;
+-
+-        QModelIndexList selectedIndexes = m_pAnalysisLibraryTableView->selectionModel()->selectedRows();
+-        foreach(QModelIndex selectedIndex, selectedIndexes) {
+-            TrackId trackId(m_pAnalysisLibraryTableModel->getFieldVariant(
+-                    selectedIndex, ColumnCache::COLUMN_LIBRARYTABLE_ID));
+-            if (trackId.isValid()) {
+-                tracks.append(trackId);
+-            }
++    if (m_bAnalysisActive || m_kmeansPending || isKmeansRunning()) {
++        // One button stops everything that is running.
++        m_kmeansPending = false;
++        if (isKmeansRunning()) {
++            KmeansDjBridge::instance()->sendUiAction(QStringLiteral("stop_analysis"));
++        }
++        if (m_bAnalysisActive) {
++            emit stopAnalysis();
++        }
++        updateAnalyzeButton();
++        return;
++    }
++    QList<AnalyzerScheduledTrack> tracks;
++    m_kmeansTrackIds.clear();
++    QModelIndexList selectedIndexes = m_pAnalysisLibraryTableView->selectionModel()->selectedRows();
++    foreach (QModelIndex selectedIndex, selectedIndexes) {
++        TrackId trackId(m_pAnalysisLibraryTableModel->getFieldVariant(
++                selectedIndex, ColumnCache::COLUMN_LIBRARYTABLE_ID));
++        if (trackId.isValid()) {
++            tracks.append(trackId);
++            m_kmeansTrackIds.append(trackId.toVariant().toInt());
+         }
++    }
++    switch (selectedAnalysis()) {
++    case AnalyzeWhat::Mixxx:
++        emit analyzeTracks(tracks);
++        break;
++    case AnalyzeWhat::Energy:
++        sendKmeansAnalysis(true, false, false);
++        break;
++    case AnalyzeWhat::Phrases:
++        sendKmeansAnalysis(false, true, false);
++        break;
++    case AnalyzeWhat::All:
++        // k-means continues in slotAnalysisActive(false).
++        m_kmeansPending = true;
++        m_pKmeansProgress->setText(QStringLiteral("k-means\uFF1A\u7B49 Mixxx \u5206\u6790\u5B8C\u518D\u7B97\u80FD\u91CF\u548C\u6BB5\u843D"));
+         emit analyzeTracks(tracks);
++        break;
+     }
++    updateAnalyzeButton();
+ }
+ 
+ void DlgAnalysis::slotAnalysisActive(bool bActive) {
+     //qDebug() << this << "slotAnalysisActive" << bActive;
+     m_bAnalysisActive = bActive;
+     if (bActive) {
+-        pushButtonAnalyze->setChecked(true);
+-        pushButtonAnalyze->setText(tr("Stop Analysis"));
+-        pushButtonAnalyze->setEnabled(true);
+         labelProgress->setEnabled(true);
+     } else {
+-        pushButtonAnalyze->setChecked(false);
+-        pushButtonAnalyze->setText(tr("Analyze"));
+         labelProgress->setText("");
+         labelProgress->setEnabled(false);
++        if (m_kmeansPending) {
++            // "Analyze all": Mixxx is done, now energy and phrases.
++            m_kmeansPending = false;
++            sendKmeansAnalysis(true, true, true);
++        }
++    }
++    if (m_pAnalyzeWhat) {
++        updateAnalyzeButton();
+     }
+ }
+ 
+diff --git a/src/library/analysis/dlganalysis.h b/src/library/analysis/dlganalysis.h
+index e891a3c..d564d47 100644
+--- a/src/library/analysis/dlganalysis.h
++++ b/src/library/analysis/dlganalysis.h
+@@ -13,6 +13,8 @@ class Library;
+ class WAnalysisLibraryTableView;
+ class WLibrary;
+ class QItemSelection;
++class QComboBox;
++class QLabel;
+ 
+ class DlgAnalysis : public QWidget, public Ui::DlgAnalysis, public virtual LibraryView {
+     Q_OBJECT
+@@ -43,6 +45,8 @@ class DlgAnalysis : public QWidget, public Ui::DlgAnalysis, public virtual Libra
+     void slotShowRecentSongs();
+     void slotShowAllSongs();
+     void installEventFilter(QObject* pFilter);
++    // k-means DJ: progress of the energy / phrase analysis in the backend.
++    void slotKmeansJobsChanged();
+ 
+   signals:
+     void loadTrack(TrackPointer pTrack);
+@@ -58,4 +62,23 @@ class DlgAnalysis : public QWidget, public Ui::DlgAnalysis, public virtual Libra
+     QButtonGroup m_songsButtonGroup;
+     WAnalysisLibraryTableView* m_pAnalysisLibraryTableView;
+     AnalysisLibraryTableModel* m_pAnalysisLibraryTableModel;
++
++    // k-means DJ: the drop-down next to "Analyze" picks what to analyze.
++    enum class AnalyzeWhat {
++        Mixxx = 0,     // Mixxx's own analysis (BPM, key, ReplayGain)
++        Energy = 1,    // k-means energy
++        Phrases = 2,   // k-means phrase structure (transition assistant)
++        All = 3,       // Mixxx first, then energy and phrases
++    };
++    AnalyzeWhat selectedAnalysis() const;
++    bool isKmeansRunning() const;
++    void updateAnalyzeButton();
++    void sendKmeansAnalysis(bool energy, bool phrases, bool refresh);
++
++    QComboBox* m_pAnalyzeWhat;
++    QLabel* m_pKmeansProgress;
++    // "All": the k-means part starts when Mixxx's analysis has finished,
++    // because the phrase analysis needs the new beat grids.
++    bool m_kmeansPending;
++    QList<int> m_kmeansTrackIds;
+ };
+diff --git a/src/skin/legacy/legacyskinparser.cpp b/src/skin/legacy/legacyskinparser.cpp
+index 4b35bcb..39f8356 100644
+--- a/src/skin/legacy/legacyskinparser.cpp
++++ b/src/skin/legacy/legacyskinparser.cpp
+@@ -31,6 +31,7 @@
+ #include "waveform/waveformwidgetfactory.h"
+ #include "widget/controlwidgetconnection.h"
+ #include "widget/wbasewidget.h"
++#include "kmeansdj/wkmeanspanel.h"
+ #include "widget/wbattery.h"
+ #include "widget/wbeatspinbox.h"
+ #include "widget/wcombobox.h"
+@@ -619,6 +620,8 @@ QList<QWidget*> LegacySkinParser::parseNode(const QDomElement& node) {
+         result = wrapWidget(parseLibrary(node));
+     } else if (nodeName == "Key") {
+         result = wrapWidget(parseEngineKey(node));
++    } else if (nodeName == "KmeansDJ") {
++        result = wrapWidget(parseKmeansDj(node));
+     } else if (nodeName == "Battery") {
+         result = wrapWidget(parseBattery(node));
+     } else if (nodeName == "SetVariable") {
+@@ -1291,6 +1294,20 @@ QWidget* LegacySkinParser::parseBeatSpinBox(const QDomElement& node) {
+     return pSpinbox;
+ }
+ 
++QWidget* LegacySkinParser::parseKmeansDj(const QDomElement& node) {
++#ifdef MIXXX_USE_QML
++    if (CmdlineArgs::Instance().isQml()) {
++        return nullptr;
++    }
++#endif
++    // k-means DJ panel: 2D cluster map, recommendation tree, transition
++    // assistant. Data comes from the external backend via KmeansDjBridge.
++    auto* pPanel = new kmeansdj::WKmeansPanel(m_pParent);
++    setupWidget(node, pPanel);
++    pPanel->installEventFilter(m_pKeyboard);
++    return pPanel;
++}
++
+ QWidget* LegacySkinParser::parseBattery(const QDomElement& node) {
+     WBattery *p = new WBattery(m_pParent);
+     setupBaseWidget(node, p);
+diff --git a/src/skin/legacy/legacyskinparser.h b/src/skin/legacy/legacyskinparser.h
+index 11cb463..4b980f9 100644
+--- a/src/skin/legacy/legacyskinparser.h
++++ b/src/skin/legacy/legacyskinparser.h
+@@ -120,6 +120,7 @@ class LegacySkinParser : public QObject, public SkinParser {
+     QWidget* parseLibrary(const QDomElement& node);
+     QWidget* parseLibrarySidebar(const QDomElement& node);
+     QWidget* parseBattery(const QDomElement& node);
++    QWidget* parseKmeansDj(const QDomElement& node);
+     QWidget* parseRecordingDuration(const QDomElement& node);
+     QWidget* parseCoverArt(const QDomElement& node);
+ 
+diff --git a/src/widget/woverview.cpp b/src/widget/woverview.cpp
+index 683810c..9bccd70 100644
+--- a/src/widget/woverview.cpp
++++ b/src/widget/woverview.cpp
+@@ -11,6 +11,7 @@
+ #include "analyzer/analyzerprogress.h"
+ #include "control/controlproxy.h"
+ #include "engine/engine.h"
++#include "kmeansdj/kmeansdjoverlay.h"
+ #include "mixer/playermanager.h"
+ #include "moc_woverview.cpp"
+ #include "preferences/colorpalettesettings.h"
+@@ -120,6 +121,8 @@ WOverview::WOverview(
+ 
+ void WOverview::setup(const QDomNode& node, const SkinContext& context) {
+     m_scaleFactor = context.getScaleFactor();
++    // k-means DJ: repaint when phrase data or transition options change.
++    kmeansdj::connectOverview(this);
+     m_signalColors.setup(node, context);
+ 
+     m_backgroundColor = m_signalColors.getBgColor();
+@@ -669,6 +672,17 @@ void WOverview::paintEvent(QPaintEvent* pEvent) {
+         drawAxis(&painter);
+         drawWaveformPixmap(&painter);
+         drawPlayedOverlay(&painter);
++        // k-means DJ: phrase band and suggested transition points.
++        const double sampleRate = m_trackSampleRateControl.get();
++        if (sampleRate > 0 && getTrackSamples() > 0) {
++            const QVariant trackId = m_pCurrentTrack->getId().toVariant();
++            kmeansdj::paintOverview(&painter,
++                    m_group,
++                    trackId.isValid() ? trackId.toInt() : -1,
++                    getTrackSamples() / (sampleRate * mixxx::kEngineChannelCount),
++                    rect(),
++                    m_orientation);
++        }
+         drawPlayPosition(&painter);
+         drawEndOfTrackFrame(&painter);
+         drawAnalyzerProgress(&painter);

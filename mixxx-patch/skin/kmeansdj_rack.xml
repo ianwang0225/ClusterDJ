@@ -1,0 +1,24 @@
+<!--
+  k-means DJ panel: 2D cluster map (key angle, BPM radius, energy brightness),
+  recommendation tree (same cluster / bridges to each other cluster) and the
+  transition assistant. Drawn by the <KmeansDJ> widget of the k-means DJ
+  patch; toggled with the K-MEANS button in the toolbar.
+-->
+<Template>
+  <WidgetGroup>
+    <ObjectName>KmeansDjRack</ObjectName>
+    <Layout>vertical</Layout>
+    <SizePolicy>me,f</SizePolicy>
+    <MinimumSize>-1,280</MinimumSize>
+    <MaximumSize>-1,280</MaximumSize>
+    <Children>
+      <KmeansDJ>
+        <SizePolicy>me,me</SizePolicy>
+      </KmeansDJ>
+    </Children>
+    <Connection>
+      <ConfigKey persist="true">[Skin],show_kmeansdj</ConfigKey>
+      <BindProperty>visible</BindProperty>
+    </Connection>
+  </WidgetGroup>
+</Template>

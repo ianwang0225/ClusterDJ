@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>k-means DJ</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "./vendor/three/three.module.min.js",
+  "three/addons/": "./vendor/three/addons/"
+} }
+</script>
+</head>
+<body>
+<div id="app">
+  <main id="stage">
+    <div id="canvas-wrap"></div>
+    <div id="hud">
+      <div id="frame-badge" hidden></div>
+      <div id="legend"></div>
+    </div>
+    <div id="tooltip" hidden></div>
+    <div id="toast" hidden></div>
+  </main>
+
+  <aside id="panel">
+    <header class="row between">
+      <h1>k-means DJ</h1>
+      <span class="row gap"><span id="mixxx-pill" class="pill" hidden></span><span id="conn" class="pill">連線中</span></span>
+    </header>
+    <p id="source" class="muted small"></p>
+    <p id="energy-note" class="warn small" hidden></p>
+    <p class="muted small">推薦下一首、一鍵載入和接歌助手在 Mixxx 的 K-MEANS 面板裡；這裡是展示用的 3D 分群圖。</p>
+
+    <section>
+      <h2>正在播</h2>
+      <div id="now" class="card muted">在 Mixxx 播一首歌，或在 3D 空間裡點一首歌</div>
+    </section>
+
+    <section>
+      <h2>群</h2>
+      <ul id="cluster-list" class="list clusters"></ul>
+    </section>
+
+    <section>
+      <h2>分群</h2>
+      <div class="stats">
+        <div><span class="muted small">群數 k</span><b id="st-k">–</b></div>
+        <div><span class="muted small">曲目數</span><b id="st-n">–</b></div>
+        <div><span class="muted small">目標函數 J</span><b id="st-j">–</b></div>
+        <div><span class="muted small">輪廓係數</span><b id="st-sil">–</b></div>
+      </div>
+      <label class="check"><input id="auto-k" type="checkbox"> 自動選 k（輪廓係數）</label>
+      <div id="auto-info" class="card small muted" hidden></div>
+      <div id="event" class="card small muted"></div>
+      <label class="slider"><span>k</span>
+        <input id="k" type="range" min="2" max="12" step="1" value="6">
+        <output id="k-out">6</output>
+      </label>
+      <div class="row gap">
+        <button id="btn-rerun" title="用新的隨機種子冷啟動 k-means++">重新冷啟動</button>
+        <button id="btn-play">播放迭代過程</button>
+      </div>
+      <label class="slider"><span>步驟</span>
+        <input id="frame" type="range" min="0" max="0" step="1" value="0">
+        <output id="frame-out">–</output>
+      </label>
+      <label class="check"><input id="show-assign" type="checkbox" checked> 播放時顯示「點 → 中心」指派線</label>
+      <h3>J 隨迭代下降</h3>
+      <canvas id="chart-j" width="320" height="120"></canvas>
+      <h3>選 k：手肘法與輪廓係數</h3>
+      <canvas id="chart-k" width="320" height="140"></canvas>
+      <p class="muted small"><span class="key-line j"></span>J（左軸）<span class="key-line s"></span>輪廓係數（右軸）　▲ 手肘點　★ 自動選的 k。點一下圖可以直接換 k（會關掉自動模式）</p>
+    </section>
+
+    <section>
+      <h2>空間權重</h2>
+      <p class="muted small">x = r cos θ，y = r sin θ，z ∝ log₂ BPM，r = r₀ + s<sub>E</sub>·E</p>
+      <label class="slider"><span>能量 s<sub>E</sub></span>
+        <input id="p-energy" type="range" min="0" max="4" step="0.1">
+        <output id="p-energy-out"></output>
+      </label>
+      <label class="slider"><span>BPM s<sub>B</sub></span>
+        <input id="p-bpm" type="range" min="0" max="15" step="0.5">
+        <output id="p-bpm-out"></output>
+      </label>
+      <label class="slider"><span>半徑 r₀</span>
+        <input id="p-r0" type="range" min="0" max="4" step="0.1">
+        <output id="p-r0-out"></output>
+      </label>
+      <label class="check"><input id="p-fold" type="checkbox"> 折疊半速 / 倍速（70 ≈ 140 BPM）</label>
+    </section>
+
+    <section>
+      <h2>顯示</h2>
+      <label class="check"><input id="v-centroids" type="checkbox" checked> 中心點與群資訊</label>
+      <label class="check"><input id="v-links" type="checkbox" checked> 推薦連線（正在播 → 推薦的歌）</label>
+      <label class="check"><input id="v-grid" type="checkbox" checked> 圓柱座標格線</label>
+      <label class="check"><input id="v-lock" type="checkbox"> 讓正在播的調性永遠朝向鏡頭（方案二）</label>
+      <label class="check"><input id="v-rotate" type="checkbox"> 自動旋轉</label>
+      <p class="muted small">● 小調 (A)　◆ 大調 (B)　拖曳旋轉，滾輪縮放，右鍵平移</p>
+    </section>
+  </aside>
+</div>
+<script type="module" src="main.js"></script>
+</body>
+</html>
